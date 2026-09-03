@@ -6,6 +6,444 @@ Selvedge uses [semantic versioning](https://semver.org/).
 
 ---
 
+## [0.3.11] — 2026-08-29
+
+**Abandoned alternatives are first-class, and the log can prove itself.** The
+active-memory release: the `expires_when` column that shipped dormant in
+v0.3.8 gets its evaluator, `reject` joins `revert` so paths never taken are
+recorded the same way paths rolled back are, and `prior_attempts` reads both
+as stated outcomes instead of inferring them. Riding along, pulled forward
+from the verifiable-claims phase: a tamper-evident hash chain over the event
+log, because a store that retains rejected decisions as its differentiator
+should be able to show the retention is intact.
+
+Three of the smaller items answer the v0.3.10 release-thread feedback
+directly (the PreCompact/SessionStart contracts, the capture-time
+`stale_when` nudge, the digest selection-order pin), and two close issues
+from the v0.3.10 release review (#30, #31).
+
+### Added
+
+- **Tamper-evident hash chain** (`selvedge-chain/1`, design (d) of
+  `docs/design/tamper-evidence-proposal.md`). Every logged event gets a
+  SHA-256 chain record in a sidecar `event_chain` table, written in the same
+  transaction, over a canonicalized 17-field core — every events column
+  except `git_commit`, which is late-bound by the post-commit hook and
+  independently checkable against git. The two legitimate mutators append
+  boundary records instead of breaking the chain: `migrate-paths --apply`
+  appends an `amend` record re-binding rewritten rows, and the
+  destructive-gated prune appends a `tombstone` accounting for the *chained*
+  rows it deleted — so a gated prune verifies clean while a silent `sqlite3`
+  deletion of a chained row fails verification. Zero new dependencies (stdlib
+  `hashlib`/`json`), no schema migration of the `events` table, genesis is
+  automatic on first write after upgrade.
+- **Two new `selvedge verify` checks.** `chain_intact` (must-fail) recomputes
+  the chain end to end — hashes, `prev_hash` threading, `seq` contiguity,
+  tombstone accounting; nothing legitimate can trip it. `chain_coverage`
+  (warn-only) counts events rows with no chain record — expected on every
+  upgraded install, so it warns without breaking CI. Threat model stated
+  plainly in the module docstring: this detects casual and accidental
+  modification; it is not proof against a motivated local attacker, who
+  controls the file and can recompute every digest.
+- **Chain attestation manifest** in `selvedge verify --json`
+  (`chain_manifest`): storage mechanism, chain algorithm, canonical-form
+  version, and the verification-procedure reference — the four fields
+  SEP-3004 §2.7 asks a self-attesting store to publish, producible here
+  precisely because the verifier ships in the package.
+- **`expires_when` evaluation in `selvedge stale`.** The column existed since
+  v0.3.8; now it does something. A decision can carry a machine-checkable
+  expiry condition in a closed four-shape grammar — `library:NAME>=VERSION`,
+  `entity:PATH:changes`, `date:ISO`, `manual:LABEL` — validated at write time
+  on every path (MCP, CLI, importers); values outside the grammar are
+  rejected, not stored. Evaluation is local-only, no network, no LLM:
+  installed distribution metadata, the event log itself, and the clock. Fired
+  conditions surface as `flag="expired"` with the pattern that fired; a
+  `library:` condition whose package isn't locally observable presents as
+  `flag="manual_review"` rather than a guess, and `manual:` never auto-fires.
+- **`change_type="reject"`.** Records "we considered this and decided against
+  it" without writing the change — the counterpart to `revert` for paths
+  never taken. No new MCP tool; logged via the existing `log_change`.
+  Adoption defended on three surfaces: a worked example in the `log_change`
+  docstring, a prompt-block sentence telling agents to log rejections (the
+  load-bearing one — it reaches the agent every session), and a
+  reject-specific validator rule nudging the reasoning to name what was
+  chosen instead, not just what was refused.
+- **`stale_when` capture nudge.** When a `reject` or `revert` lands with
+  neither `stale_when` nor `expires_when`, the validator suggests recording
+  the invalidating condition — the reason a decision was made is also the
+  condition under which it should die. Warns, never rejects, same posture as
+  the secret-shape warnings. Digest rows whose `stale_when` condition has
+  since matched present as *re-examine* rather than a bare *reverted* —
+  presentation only; the stored verdict never mutates, and closing the loop
+  still takes an explicit `supersede`.
+- **`selvedge supersede` gains `-d/--diff`, `--revisit-after`, and
+  `--expires-when`** (#31), with the same semantics as `selvedge log`. The
+  storage layer accepted them all along and v0.3.10 fixed `log_change`
+  dropping them on the supersede branch — but the guided command never
+  exposed them, so the raw path could record the re-apply migration and the
+  recheck date while the documented path could not. Parity restored, and the
+  guided flow's diff/reasoning now pass through the same size-bound and
+  secret-shape checks as every other write path.
+
+### Changed
+
+- **`prior_attempts` confidence tiers.** An attempt closed by an explicit
+  `reject` or `revert` event now reports `confidence: "exact"` — the outcome
+  is stated in the log, not inferred. The v0.3.7 proximity heuristic remains
+  as the tiebreaker for attempts without a stated outcome. No API change for
+  callers, but **results move**: rows that previously came back as
+  `confidence: proximity_high` can now come back as `confidence: exact`, so
+  callers filtering on `proximity_high` should also accept `exact`.
+- **PreCompact reminder contracts, pinned.** Two behaviors the hook already
+  implied are now asserted: repeat-fire stability (two consecutive
+  compactions with no store change emit byte-identical reminders, and the
+  reminder goes quiet for an entity once its `log_change` lands), and the
+  reminder now distinguishes "edited with no log" from "log exists but was
+  truncated" — the v0.3.10 `…[truncated NNKB]` markers make the second case
+  detectable, and its fix (re-log a concise version before the clipped
+  reasoning is compacted away) is different from the first's.
+- **SessionStart digest selection order is a documented contract.** The
+  digest is bounded by construction (5 per section + `digest_max_bytes`), so
+  store growth changes *which* five surface, not how many. The order —
+  most-overdue revisits first, then condition matches by decision time, most
+  recent reverts first, most recently active changesets — is now in the hook
+  docstring and pinned by tests, including a seeded regression fixture for
+  the digest-boundary race: a supersede landing between seed and render
+  yields a digest naming exactly one effective verdict. Deliberately dumb
+  ranking — overdue-ness and recency, nothing semantic; anything smarter
+  waits on Phase 2.24's delivery-mode measurement.
+- **`selvedge prompt` block** now tells agents to log rejections and reverts
+  with their invalidating conditions; the bundled skill is regenerated from
+  it. The sentinel-bracketed `--install` path stays idempotent across the new
+  content.
+
+### Fixed
+
+- **An id-less supersede no longer re-opens every earlier revert on the
+  path** (#30). The timestamp fallback in `get_prior_attempts` matched a
+  supersede-without-link against *every* earlier closing removal, so one
+  hand-logged `supersede` flipped independent, still-standing reverts to
+  `reopened`. The fallback now mirrors `log_supersede`'s own auto-link rule:
+  an id-less supersede re-opens at most the single removal it would have
+  auto-linked to at write time; earlier reverts keep their verdicts.
+
+### Notes
+
+- Test suite 984 → 1114. The soft budget for this phase is ≤40 new tests —
+  already raised from ≤25 to absorb the release-thread cluster — and this
+  release exceeds it deliberately, which the budget discipline requires
+  calling out: the overrun is the tamper-evidence chain pulled forward from
+  the verifiable-claims phase (~33 tests in `test_tamper_evidence.py` plus
+  the `verify` additions) on top of the `expires_when` grammar suite and the
+  hook-contract fixtures the thread feedback committed this release to.
+  Coverage 89.4%, flat against v0.3.10.
+- Schema tax 4445/5450 (was 3705/3800) — `log_change` gained the
+  `expires_when` parameter and `get_stale_decisions` documents the three
+  surfacing flags, so the resident tool-surface cost moves this release; the
+  core surface is 2.2% of a 200k-token window.
+- The chain makes no claim about rows that predate it — including whether
+  they still exist. Pre-genesis rows are *unchained, not invalid*, surfaced
+  by the warn-only `chain_coverage` check; a `chain seal` command for
+  opt-in retroactive coverage is future work, per the design doc. Selvedge's
+  own dogfood store crossed its genesis with this release — the decisions
+  behind v0.3.11 are the first chained rows.
+
+## [0.3.10] — 2026-08-05
+
+**Config + delivery.** A deliberate two-theme release: the memory comes to the
+agent, and the store gets its dials. Ships alongside the closure of the five
+issues left open by the 2026-08-01 review.
+
+The delivery half answers a measured failure mode rather than a hunch. Two
+independent 2026 papers — "Delivery, Not Storage" (arXiv 2607.20972) and
+PROJECTMEM (arXiv 2606.12329) — recorded pull-model memory tools going unused:
+zero voluntary memory operations across 114 turns against a pre-seeded store,
+while deterministic injection landed every time. Selvedge already shipped the
+gate half; what was missing was delivery when there is nothing to veto.
+
+The version number is also the fix for a distribution problem. The official MCP
+Registry's latest-resolution is semver-shaped and cannot rank four-segment
+PEP 440 releases above `0.3.9`, so `?version=latest` served 0.3.9 — the one
+release that dies at import. Three-segment `0.3.10` is the durable correction.
+
+### Added
+
+- **SessionStart delivery hook.** Injects a compact, relevance-gated digest as
+  a session begins: decisions due for revisit, entities whose standing verdict
+  is *reverted*, recent changesets. Quiet when there is nothing to say,
+  size-capped via `digest_max_bytes`, read-only, fail-open, templated. Emitted
+  through `hookSpecificOutput.additionalContext` — plain stdout is ignored by
+  the harness.
+- **PreCompact delivery hook.** Fires immediately before context compaction
+  destroys the session's reasoning and names watched entities edited this
+  session with no `log_change` recorded, subtracting what is already stored.
+  **Advisory only** — the hook API allows a veto via exit code 2 or
+  `{"decision": "block"}`, and Selvedge uses neither. Blocking compaction does
+  not inconvenience a tool call; it wedges the session. Asserted in tests.
+- **`selvedge export --format markdown`.** A deterministic, stably-anchored
+  digest of the store, grouped by entity with reverted decisions first,
+  designed to be committed next to `.selvedge/` so captured intent is
+  reviewable in a diff. Regenerating with no new events produces a zero-line
+  diff. Zero-LLM, no new MCP tool.
+- **First-class `.selvedge/config.toml`** with the full key set —
+  `retention_days_events` (default: never), `retention_days_tool_calls`,
+  `backup_keep_last`, `diff_bytes`, `reasoning_bytes`, `db_size_warn_mb`,
+  `stale_days`, `digest_max_bytes`, `redaction_patterns` — and a canonical
+  precedence chain: CLI flag > env var > project config > global
+  `~/.selvedge/config.toml` > default. `SELVEDGE_DB` remains the one exception
+  and always wins for database resolution. `selvedge doctor` prints the
+  effective value and the precedence step for every setting.
+- **`selvedge prune --include-events`.** The first path that can delete
+  captured reasoning, so it requires *both* an interactive confirmation and
+  `SELVEDGE_DESTRUCTIVE=1`, plus an audit line in `.selvedge/prune.log`.
+  Neither gate alone is enough: `--yes` in a cron entry defeats a prompt, and a
+  shell profile defeats an env var. Events retention defaults to infinity.
+- **Event-size bounds at log time.** `diff_bytes` / `reasoning_bytes` truncate
+  with a `…[truncated NNKB]` marker, a warning in the existing warnings list,
+  and a count in `selvedge stats`. Loud on purpose — silently clipping the
+  reasoning behind a decision is the loss this tool exists to prevent.
+- **Secret-shape warnings at `log_change`.** A conservative built-in set
+  (vendor-prefixed keys, PEM headers, bearer tokens, `SECRET=<opaque>`
+  assignments, credentialed connection strings), extendable via
+  `redaction_patterns`, checked on both surfaces into the existing `warnings`
+  list. Warn, never reject. A `doctor` row scans what is already stored, since
+  the write-time check cannot see it. Closes the cross-cutting risk register's
+  "reasoning stored verbatim in a committed store" entry, whose prior
+  mitigation was documentation.
+- **`doctor` gains** a database-size warning against `db_size_warn_mb`, a
+  per-setting config-precedence readout, and the stored-secret scan.
+
+### Changed
+
+- **One canonical description, everywhere, enforced.** The repo carried five
+  different one-liners and none was canonical — including `pyproject.toml`'s,
+  which becomes the PyPI summary that downstream directory cards echo verbatim.
+  All short-description surfaces now carry an identical line derived from
+  `docs/positioning.md`; `manifest.json` may elaborate but must open with it.
+  A description-sync test sits beside the version-sync test, plus an assertion
+  that no description embeds release-specific "New in vX" text — `manifest.json`
+  was shipping "New in v0.3.9.2" to readers of v0.3.9.3.
+- **README positioning.** Rejected paths lead; determinism is stated as shared
+  ground rather than a separator (OpenLore is deterministic-native too) with
+  append-only testimony as the actual wedge. The comparison table gains a
+  "Rejected paths" column, corrects Git AI's mechanism (agent-invoked
+  checkpoint → Git notes, **not** git hooks), disambiguates the two AgentDiff
+  projects by owner and URL, and links every entry. The posture line —
+  *local-first by default, team-server by choice, zero-LLM always* — is now in
+  the README.
+- **The README CI-snippet action pin joins the version-bump surfaces**, with a
+  hygiene test grepping it against the current version. It sat at `v0.3.9`
+  through three point releases: stale, and post-mcp-2.0 non-installable.
+- `.selvedge/config.toml` settings are read through one shared layer rather
+  than per-command, and both `log_change` write paths share one limits check.
+
+### Fixed
+
+- **The PreToolUse hook's allow path is ~40% faster** — p50 33.6 ms → 20.1 ms
+  per gated tool call against a 14 ms interpreter floor, measured n=60
+  interleaved. The hook's own logic was always 0.58 ms; the rest was import
+  cost for work the common path never does. Heavy imports moved below the
+  early return, `Decision` is no longer a `@dataclass`, and the public API
+  resolves lazily (PEP 562) so importing any `selvedge.*` submodule no longer
+  pulls the whole surface. **`SELVEDGE_HOOK_DISABLE=1` now actually
+  short-circuits** — it was checked after every import had run, so it measured
+  the same as not setting it. Verified byte-identical across 13 payloads.
+  (#20)
+- **`log_change` no longer discards `revisit_after`, `constraint` and
+  `stale_when`** on the rename and supersede branches, or `diff` on supersede.
+  They were accepted, validated, then dropped, with `{"status": "logged",
+  "warnings": []}` returned — so a decision recorded at a rename never
+  surfaced in `selvedge stale`. Fixed in storage so both surfaces inherit it.
+  (#21)
+- **The Docker image no longer ships the maintainer's database.** `.selvedge/`
+  is git-tracked by design, and `COPY . /app` with `WORKDIR /app` put it where
+  the entrypoint's walk-up resolution selected it — the container served
+  someone else's change history as its default state. `.dockerignore` is now a
+  fail-closed allowlist, `SELVEDGE_DB` is pinned in the image, and a hygiene
+  test ports Docker's own matcher to assert the resulting file set. (#22)
+- **The CLI and the MCP server return identical structures.** `metadata` was a
+  dict on `blame` and a JSON string on five other read surfaces, so the
+  documented `event["metadata"]["renamed_from"]` idiom raised `TypeError`
+  everywhere but `blame`; `prior_attempts --fuzzy` returned lists of different
+  lengths with a malformed note row; an empty changeset was `[]` on one surface
+  and an error list on the other. A shared presenter layer now backs both.
+  `doctor`'s check engine moved to `selvedge/diagnostics.py`, resolving a
+  forward reference that only worked because it was read at call time. (#26)
+- **~12 deliberate guards were executed but unasserted** — each deletable with
+  the suite green. Mutation score on the sampled set: 64% → 100%. Includes a
+  test that had decayed to a no-op and one that compared its result against the
+  constant that produced it. Adds the repo's first `tests/conftest.py`, pinning
+  `SELVEDGE_DB` to a temp path so no test can reach the real store. (#23)
+
+### Notes
+
+- Test suite 826 → 984. The soft budget for this phase is ≤45 new tests and
+  this release exceeds it, which the budget discipline requires calling out:
+  the overrun is the cost of the two-theme combine (config and delivery each
+  carry their own suite) plus the five review issues folded in, of which #23 is
+  a pure test-coverage issue. Coverage 88.3% → 89.0%.
+- Schema tax unchanged at 3705/3800 tokens — no MCP tool signatures were
+  touched, and no tools were added.
+- The config and delivery halves landed as separate commit series so either can
+  be reverted without dragging the other.
+
+---
+
+## [0.3.9.3] — 2026-08-01
+
+**Unbreaks `pip install selvedge`, plus a full code-quality pass.** `mcp` 2.0.0
+(2026-07-28) removed `mcp.server.fastmcp`, and Selvedge declared `mcp>=1.0.0`
+with no upper bound — so every fresh install since then resolved 2.0.0 and
+`selvedge-server` died at import. That pin is the reason to take this release.
+It arrives alongside a full code-quality pass. Nine parallel reviews across correctness,
+concurrency, security, performance, API consistency, test quality, code health
+and packaging, with every finding put through an adversarial verification pass
+before it was acted on. Seventeen confirmed defects fixed; the rest filed. No
+schema change and no tool-surface change — every fix below is behavioral or
+internal, so this is a drop-in for anyone on 0.3.9.x.
+
+### Fixed
+
+- **`pip install selvedge` works again.** `mcp>=1.0.0` had no upper bound, so a
+  fresh install resolved `mcp` 2.0.0 (released 2026-07-28), which removed
+  `mcp.server.fastmcp` — `selvedge-server` failed at import. Pinned to `<2.0.0`;
+  the 2.x migration is tracked separately.
+- **`.selvedge/config.toml` is honored on Python 3.10.** `tomllib` is stdlib
+  only from 3.11 and the `tomli` fallback was never declared, so a production
+  install on the declared floor silently ignored the file — including a user
+  narrowing the hook's watch globs, who then kept getting blocked on files they
+  had explicitly opted out of.
+- **Schema-qualified DDL records the right entity.** `CREATE TABLE public.users`
+  recorded an entity named `public` and lost every column event;
+  `ALTER TABLE public.users ADD COLUMN` matched nothing and was dropped
+  silently. Both are the default spelling in Postgres dumps.
+- **`CREATE INDEX` and `DROP INDEX` share one entity**, so an index add can
+  finally be closed by its own removal — they were recorded against the table
+  and the index name respectively, so `prior_attempts` reported a dropped index
+  as still active.
+- **The telemetry heartbeat actually sends.** It stamped its 24-hour rate limit
+  *before* sending and the daemon thread died at interpreter exit first —
+  measured, 1 run in 20 reached the socket while 20 in 20 wrote the stamp.
+- **`.selvedge/hook_sessions/` is gitignored** (it carries agent session ids);
+  only `backups/` was covered.
+- **Oversized inputs return the documented error shape** instead of raising a
+  raw `sqlite3.OperationalError` or `OverflowError`.
+- **The hook no longer blocks read-only commands.** The Bash gate treated every
+  path-shaped token as a write, so `cat`, `git diff`, `git log`, `pytest`,
+  `ruff check` and `mypy` against a watched path all blocked. Worse, the
+  remediation the block message prints — `selvedge prior-attempts '<path>'` —
+  is itself a Bash command containing that path, so following the instruction
+  produced the same block, with no CLI-only way out (the advertised
+  `SELVEDGE_HOOK_DISABLE=1` does nothing when written into the command, since
+  the hook reads its own process environment). A Bash call now counts as
+  touching a path only when the command plausibly writes to one.
+- **The hook stops treating other repositories' files as yours.** `_relative_to`
+  ended in `lstrip("./")`, which strips leading *characters* rather than a
+  prefix — so `../x` became `x`, an absolute path in another checkout became a
+  relative-looking one, and `.hidden/schema.sql` became `hidden/schema.sql`.
+  That last one made enforcement silently inert for dotfile paths, because the
+  hook and `canonicalize_entity_path` disagreed about the entity's identity.
+- **Commented-out DDL no longer creates phantom history.** The SQL importer
+  split on bare `;` over raw text, so `-- ALTER TABLE users DROP COLUMN email;`
+  in a comment produced a real `remove` event, and the column then read as
+  `reverted` — which gates the hook. Same for `/* ... */` and for a semicolon
+  inside a string literal.
+- **`import --from-git` no longer invents rollbacks.** Any commit whose message
+  merely contained "revert" seeded `revert` events on every file it touched, so
+  `feat(ui): add a revert button to the toolbar` marked `app.py` reverted.
+  Detection is now anchored on git's own conventions.
+- **`blame`, `diff` and `history` find entities logged under a different
+  spelling.** Writes canonicalized `entity_path` but these three reads compared
+  the caller's raw string against the stored value, so the workflow Selvedge
+  itself installs — `prior_attempts <entity>`, then `blame <entity>` — returned
+  a hit followed by two misses on a `./`-prefixed path.
+- **Concurrent upgrades no longer crash.** `apply_migrations` decided a
+  migration was pending outside any write lock and used a deferred `BEGIN`, so
+  N processes opening a database with the same migration pending all re-ran the
+  `ALTER TABLE`; the losers died with `duplicate column name`, which is not a
+  lock error and so escaped the retry ladder and the `SelvedgeStorage`
+  constructor. Measured at 3 of 6 trials with 8 contenders before the fix.
+- **An interrupted backup can no longer destroy your last good one.**
+  `VACUUM INTO` wrote straight to the final `selvedge-*.db` name with no
+  cleanup on failure, so a truncated snapshot was reported by `doctor` as a
+  healthy recent backup and consumed a rotation slot — evicting the only
+  restorable file.
+- **Timestamps are fixed-width, so ordering is correct.** Omitting the
+  fractional part at zero microseconds meant `...12:00:00Z` sorted *after*
+  `...12:00:00.500000Z`, because `.` sorts below `Z`. Mixed precision is
+  routine: git and Agent Trace imports are second-precision. The visible
+  symptom was `blame` returning the older event and a re-opened decision
+  reading back as `reverted`.
+- **`selvedge setup` no longer deletes surrounding content from `CLAUDE.md`.**
+  A stray `<!-- selvedge:start -->` earlier in the file — someone documenting
+  the convention, or a merge that dropped an end marker — made the managed
+  block match span back to it, silently removing everything in between.
+  Duplicate blocks now converge instead of leaving a stale one in place.
+- **`6M` no longer means six minutes.** Case-insensitive unit matching resolved
+  the usual spelling of "six months" to minutes, so `--since 6M` showed six
+  minutes and a `revisit_after` of `6M` fell due immediately and stayed
+  overdue. `90D` still works; only the ambiguous bare `M` is rejected.
+- **`blame --json` emits JSON on a miss** instead of Rich markup on stdout —
+  it was the one command in the CLI whose `--json` output could fail to parse.
+- **`selvedge log` and `selvedge supersede` count toward `selvedge stats`.**
+  CLI reads fed the coverage denominator while CLI writes fed nothing, so a
+  correctly-logged CLI session reported 0% coverage and the report advised the
+  user to do what they had just done.
+- **`search` covers the four columns it documents.** It also matched
+  `change_type`, undocumented, so searching "revert" returned every
+  revert-typed event rather than events discussing one.
+- **`diff` and `history` describe `entity_path` accurately.** They called it a
+  "path prefix"; it is a dotted-segment prefix, so `src/` matched nothing and
+  `src/auth.py` did not cover `src/auth.py::login` — a confident empty answer
+  to "what happened to this file?".
+- **`SECURITY.md` no longer claims nothing leaves your machine.** The
+  default-on PyPI version check made that false. The narrower claim — no code,
+  paths, diffs, or reasoning text ever leaves, and the two outbound requests
+  carry none of it — is both true and stronger.
+
+### Changed
+
+- **Performance: the entity-path read is indexed.** `entity_path = ? OR
+  entity_path LIKE ?` — the query behind `prior_attempts`, `blame`, `diff`,
+  `history` and the hook — was full-scanning `events`, because `idx_entity_path`
+  is BINARY-collated and SQLite's default `LIKE` is case-insensitive, so the
+  planner could never use it. A NOCASE-collated index gives it a MULTI-INDEX OR.
+  Measured 7.409 ms → 0.347 ms per query at 100k events; end-to-end hook p50 had
+  been ~4.9 s at 890k events. Installs itself on existing databases; no
+  migration needed.
+- Coverage `omit` no longer lists a file that does not exist, and the
+  `Python :: 3.13` classifier matches what CI has been testing all along.
+
+### Security
+
+- **The published composite action no longer interpolates its inputs into
+  shell scripts.** All six `${{ inputs.* }}` references sat directly in `run:`
+  text, and `${{ }}` expansion is textual and pre-shell — so a consumer wiring
+  a dynamic value in could inject commands that run in *their* runner with
+  *their* `GITHUB_TOKEN` in scope. They now pass through `env:` as quoted
+  shell variables.
+- **`mcp-publisher` is pinned and checksum-verified.** It was fetched from a
+  `releases/latest` URL and executed in a job holding OIDC `id-token: write`
+  for the MCP Registry namespace, automatically on every tag push, with no
+  human between the download and the privileged call. Third-party actions are
+  pinned to commit SHAs, and `test.yml` declares least-privilege permissions.
+- **The npm shim validates `SELVEDGE_VERSION`.** On Windows a `.cmd`/`.bat`
+  runner is spawned with `shell: true`, and Node does not escape arguments in
+  shell mode, so a value of `1.0 & calc` in a shared `.mcp.json` would execute
+  the injected command.
+
+### Added
+
+- **`selvedge status --json`** — the last read command without it, while the
+  docs and the shipped agent prompt both say to add `--json` to any read.
+- `tests/` grew from 739 to 826, concentrated on guards a mutation pass showed
+  were executed but unasserted, plus the first multi-writer test of the
+  pending-migration path and the first structural (`EXPLAIN QUERY PLAN`) index
+  guard.
+- Two accepted risks written into the cross-cutting register with their
+  reasoning: the hook's fail-open posture on unrecognized writes, and verbatim
+  reasoning text living in a store that gets committed.
+
 ## [0.3.9.2] — 2026-07-23
 
 **The Claude Code plugin, from scaffolding to first-class.** v0.3.7 registered

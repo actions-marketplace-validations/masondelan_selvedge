@@ -31,21 +31,32 @@ Convention notes for v0.3.3+:
 """
 
 import inspect
-import json
+import sys
 from typing import Annotated, TypedDict
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
+from . import __version__
 from .config import get_db_path
+from .expires_when import validate_expires_when
 from .logging_config import configure_logging
 from .models import ChangeEvent
+from .presenters import (
+    BlameResult,
+    blame_payload,
+    changeset_payload,
+    prior_attempts_payload,
+)
 from .storage import SelvedgeStorage
 from .timeutil import normalize_revisit_after, parse_time_string
 from .validation import (
+    apply_event_limits,
     check_entity_path_shape,
+    check_invalidation_capture_nudge,
     check_reasoning_quality,
+    check_reject_reasoning,
     check_revisit_nudge,
 )
 
@@ -104,6 +115,12 @@ mcp = FastMCP(
     ),
 )
 
+#: Upper bound on every `limit` parameter. The fields carried `ge=1` but no
+#: ceiling, so `limit=10**19` reached sqlite3 and raised OverflowError — a raw
+#: exception where this surface's convention is an error payload. Well above
+#: any real page size.
+_MAX_LIMIT = 1000
+
 _storage: SelvedgeStorage | None = None
 
 
@@ -145,60 +162,10 @@ class LogChangeResult(TypedDict):
     supersedes: str
 
 
-class BlameResult(TypedDict):
-    """The most recent change for an entity, or an error payload.
-
-    On success: every event field is populated, ``error`` is the empty
-    string. On miss: every event field is empty, ``error`` carries the
-    "no history found" message.
-    """
-
-    id: str
-    timestamp: str
-    entity_type: str
-    entity_path: str
-    change_type: str
-    diff: str
-    reasoning: str
-    agent: str
-    session_id: str
-    git_commit: str
-    project: str
-    changeset_id: str
-    metadata: dict
-    revisit_after: str
-    expires_when: str
-    supersedes: str
-    constraint: str
-    stale_when: str
-    superseded_by: str
-    status: str
-    error: str
-
-
-_EMPTY_BLAME: BlameResult = {
-    "id": "",
-    "timestamp": "",
-    "entity_type": "",
-    "entity_path": "",
-    "change_type": "",
-    "diff": "",
-    "reasoning": "",
-    "agent": "",
-    "session_id": "",
-    "git_commit": "",
-    "project": "",
-    "changeset_id": "",
-    "metadata": {},
-    "revisit_after": "",
-    "expires_when": "",
-    "supersedes": "",
-    "constraint": "",
-    "stale_when": "",
-    "superseded_by": "",
-    "status": "",
-    "error": "",
-}
+# `BlameResult` and the empty template live in `selvedge.presenters`, next to
+# the function that builds them, so the CLI can produce the identical shape
+# without importing this module (and with it the FastMCP runtime). Re-exported
+# here because the tool's return annotation is what generates its outputSchema.
 
 
 # ---------------------------------------------------------------------------
@@ -260,8 +227,10 @@ def log_change(
             description=(
                 "What kind of change. One of: add, remove, modify, rename, retype, "
                 "create, delete, index_add, index_remove, migrate, revert "
-                "(tried and rolled back), supersede (re-open a reverted "
-                "decision). Invalid values are rejected — pick the closest match."
+                "(tried and rolled back), reject (considered and decided "
+                "against, without writing the change), supersede (re-open a "
+                "reverted decision). Invalid values are rejected — pick the "
+                "closest match."
             ),
         ),
     ],
@@ -360,6 +329,25 @@ def log_change(
             ),
         ),
     ] = "",
+    expires_when: Annotated[
+        str,
+        Field(
+            default="",
+            description=(
+                "Optional machine-checkable expiry condition for this "
+                "decision. Closed grammar, validated at write time: "
+                "'library:NAME>=VERSION' (revisit when the named dependency "
+                "reaches a version, e.g. 'library:django>=5.0'), "
+                "'entity:PATH:changes' (revisit when that entity next "
+                "changes, e.g. 'entity:users.email:changes'), 'date:ISO' "
+                "(revisit on a date, e.g. 'date:2027-01-01'), or "
+                "'manual:LABEL' (opaque label for human review; never "
+                "auto-fires). `stale_decisions` evaluates these from local "
+                "state — no network, no LLM — and flags 'expired' with the "
+                "pattern that fired. Values outside the grammar are rejected."
+            ),
+        ),
+    ] = "",
     constraint: Annotated[
         str,
         Field(
@@ -388,8 +376,10 @@ def log_change(
             description=(
                 "Id of the prior event this change overrides; only valid with "
                 "change_type='supersede'. Empty auto-links the entity's most "
-                "recent remove/delete. Append-only — the old verdict is never "
-                "edited, just derived as superseded."
+                "recent removal event (remove/delete/index_remove/revert/"
+                "reject) — so after a standalone rejection it re-opens the "
+                "rejection. Append-only — the old verdict is never edited, "
+                "just derived as superseded."
             ),
         ),
     ] = "",
@@ -431,6 +421,28 @@ def log_change(
             reasoning="Split auth.py into an auth/ package; login moved.",
         )
 
+    Rejections: when you consider an approach and decide against it WITHOUT
+    writing the change, record the verdict with `change_type="reject"` — the
+    abandoned path is a first-class event, and the next agent's
+    `prior_attempts` query finds it as a high-confidence ("exact") row
+    instead of re-deriving the dead end. Name what was rejected AND what was
+    chosen instead, and record the condition that would invalidate the
+    verdict. Example:
+
+        log_change(
+            entity_path="users.card_pan",
+            change_type="reject",
+            entity_type="column",
+            reasoning="Rejected storing raw card PANs on the user row — "
+                      "went with provider tokens instead; PANs in our own "
+                      "DB put us in PCI scope.",
+            stale_when="payment provider changed",
+            expires_when="entity:deps/stripe:changes",
+        )
+
+    Use `change_type="revert"` for the sibling case — the change WAS written
+    and then rolled back (clearer than a plain remove).
+
     Superseding a reverted decision: when a reverted change becomes correct
     again (the constraint that killed it no longer holds), do NOT delete or
     edit history — log with `change_type="supersede"` and the reason. The
@@ -441,8 +453,9 @@ def log_change(
 
     On validation failure (invalid change_type, missing entity_path,
     `rename_from` set without change_type='rename', `supersedes` set without
-    change_type='supersede', or a supersede with nothing to re-open) the
-    result is `{"status": "error", "error": "..."}` with no event written.
+    change_type='supersede', a supersede with nothing to re-open, or an
+    `expires_when` outside the closed grammar) the result is
+    `{"status": "error", "error": "..."}` with no event written.
     """
     storage = get_storage()
     storage.record_tool_call("log_change", entity_path=entity_path, agent=agent)
@@ -463,12 +476,19 @@ def log_change(
         return _error("supersedes is only valid with change_type='supersede'")
 
     # Normalize revisit_after with the same grammar as `--since` (relative
-    # offsets are preserved, absolute dates canonicalized). A bad value is a
+    # offsets are preserved, absolute dates canonicalized), and validate
+    # expires_when against the closed grammar (v0.3.11). A bad value is a
     # validation error, not a silent drop.
     try:
         normalized_revisit = normalize_revisit_after(revisit_after)
+        normalized_expires = validate_expires_when(expires_when)
     except ValueError as e:
         return _error(str(e))
+
+    # Size bounds + secret-shape check, shared with the CLI write path.
+    # Runs before the event is built so what gets stored is what the
+    # warnings describe.
+    diff, reasoning, limit_warnings = apply_event_limits(diff, reasoning)
 
     try:
         if rename_from:
@@ -486,6 +506,10 @@ def log_change(
                 git_commit=git_commit,
                 project=project,
                 changeset_id=changeset_id,
+                revisit_after=normalized_revisit,
+                expires_when=normalized_expires,
+                constraint=constraint,
+                stale_when=stale_when,
             )
             stored = events[-1]
         elif change_type == "supersede":
@@ -493,9 +517,12 @@ def log_change(
             # reverted event is validated/auto-resolved in one place.
             stored = storage.log_supersede(
                 entity_path,
+                diff=diff,
                 reasoning=reasoning,
                 constraint=constraint,
                 stale_when=stale_when,
+                revisit_after=normalized_revisit,
+                expires_when=normalized_expires,
                 supersedes=supersedes,
                 agent=agent,
                 session_id=session_id,
@@ -516,6 +543,7 @@ def log_change(
                 project=project,
                 changeset_id=changeset_id,
                 revisit_after=normalized_revisit,
+                expires_when=normalized_expires,
                 constraint=constraint,
                 stale_when=stale_when,
             )
@@ -523,10 +551,15 @@ def log_change(
     except ValueError as e:
         return _error(str(e))
 
-    warnings = check_reasoning_quality(reasoning)
+    warnings = list(limit_warnings)
+    warnings += check_reasoning_quality(reasoning)
+    warnings += check_reject_reasoning(stored.change_type, reasoning)
     warnings += check_entity_path_shape(stored.entity_path, stored.entity_type)
     warnings += check_revisit_nudge(
         stored.change_type, stored.entity_type, stored.revisit_after
+    )
+    warnings += check_invalidation_capture_nudge(
+        stored.change_type, stored.stale_when, stored.expires_when
     )
     return {
         "id": stored.id,
@@ -547,16 +580,16 @@ def diff(
         str,
         Field(
             description=(
-                "Entity path or path prefix. Prefix matching is supported: "
-                "'users' returns history for the users table AND all its columns "
-                "('users.email', 'users.created_at', etc.). Use a more specific "
-                "path to narrow the result."
+                "Entity path, or a DOTTED prefix of one: 'users' also covers "
+                "'users.email'. Not a raw string prefix — 'src/' matches "
+                "nothing, and 'src/auth.py' does not cover "
+                "'src/auth.py::login'."
             ),
         ),
     ],
     limit: Annotated[
         int,
-        Field(default=20, ge=1, description="Maximum number of events to return."),
+        Field(default=20, ge=1, le=_MAX_LIMIT, description="Maximum number of events to return."),
     ] = 20,
 ) -> list[dict]:
     """Get change history for a codebase entity, newest first.
@@ -597,42 +630,7 @@ def blame(
     """
     storage = get_storage()
     storage.record_tool_call("blame", entity_path=entity_path)
-    result = storage.get_blame(entity_path)
-    if not result:
-        miss = dict(_EMPTY_BLAME)
-        miss["error"] = f"No history found for '{entity_path}'"
-        return miss  # type: ignore[return-value]
-    # Merge over the empty template so every schema field is populated
-    # even if the storage layer returns a slimmer dict.
-    populated = dict(_EMPTY_BLAME)
-    populated.update(result)
-    # Storage returns metadata as a JSON string; the schema declares it
-    # as an object. Parse it so the caller gets a dict, with a graceful
-    # fallback to empty-dict on malformed data.
-    md = populated.get("metadata", "")
-    if isinstance(md, str):
-        try:
-            populated["metadata"] = json.loads(md) if md else {}
-        except json.JSONDecodeError:
-            populated["metadata"] = {}
-    # The active-memory (v0.3.8) and supersede (v0.3.9.1) columns are
-    # NULLABLE — pre-migration rows read back as NULL. Coalesce to "" so the
-    # schema's "string" contract holds.
-    for nullable in (
-        "revisit_after", "expires_when", "supersedes", "constraint", "stale_when",
-    ):
-        if populated.get(nullable) is None:
-            populated[nullable] = ""
-    # Derived decision state: entity-level status plus whether THIS event
-    # has been overridden by a later supersede.
-    decision = storage.get_decision_status(entity_path)
-    populated["status"] = decision["status"]
-    populated["superseded_by"] = next(
-        (e["superseded_by"] for e in decision["trail"] if e["id"] == populated["id"]),
-        "",
-    )
-    populated["error"] = ""
-    return populated  # type: ignore[return-value]
+    return blame_payload(storage, entity_path)
 
 
 @mcp.tool(
@@ -655,7 +653,13 @@ def history(
     ] = "",
     entity_path: Annotated[
         str,
-        Field(default="", description="Filter to a specific entity or path prefix."),
+        Field(
+            default="",
+            description=(
+                "Filter to an entity, or a DOTTED prefix of one ('users' also "
+                "covers 'users.email'). Not a raw string prefix."
+            ),
+        ),
     ] = "",
     project: Annotated[
         str,
@@ -667,7 +671,7 @@ def history(
     ] = "",
     limit: Annotated[
         int,
-        Field(default=50, ge=1, description="Maximum number of results."),
+        Field(default=50, ge=1, le=_MAX_LIMIT, description="Maximum number of results."),
     ] = 50,
 ) -> list[dict]:
     """Filtered change history across all entities, newest first.
@@ -719,10 +723,7 @@ def changeset(
     """
     storage = get_storage()
     storage.record_tool_call("changeset")
-    events = storage.get_changeset(changeset_id)
-    if not events:
-        return [{"error": f"No events found for changeset '{changeset_id}'"}]
-    return events
+    return changeset_payload(storage, changeset_id)
 
 
 @mcp.tool(
@@ -743,7 +744,7 @@ def search(
     ],
     limit: Annotated[
         int,
-        Field(default=20, ge=1, description="Maximum number of results."),
+        Field(default=20, ge=1, le=_MAX_LIMIT, description="Maximum number of results."),
     ] = 20,
 ) -> list[dict]:
     """Full-text search across entity paths, diffs, reasoning, and agents.
@@ -805,11 +806,12 @@ def prior_attempts(
         Field(
             default="proximity_high",
             description=(
-                "Confidence floor. 'proximity_high' (default) returns only "
-                "attempts that were clearly tried and then reverted within the "
-                "window — the high-signal 'rejected before' cases. Pass "
-                "'proximity_low' to also see the noisy tail (still-active changes "
-                "and far-apart reverts)."
+                "Confidence floor. 'proximity_high' (default) returns the "
+                "high-signal rows: attempts closed by an explicit revert/"
+                "reject (confidence 'exact' — always clears this floor, "
+                "including standalone rejections) plus attempts reverted "
+                "within the window. Pass 'proximity_low' to also see the "
+                "noisy tail (still-active changes and far-apart reverts)."
             ),
         ),
     ] = "proximity_high",
@@ -818,17 +820,20 @@ def prior_attempts(
         Field(
             default=10080,
             ge=1,
+            le=_MAX_LIMIT,
             description=(
                 "Proximity window in minutes for the add->remove revert "
-                "heuristic. An attempt removed within this many minutes is "
-                "'proximity_high'; beyond it, 'proximity_low'. Default 10080 "
-                "(7 days)."
+                "heuristic — the tiebreaker for IMPLICIT removal types only. "
+                "An attempt removed within this many minutes is "
+                "'proximity_high'; beyond it, 'proximity_low'. Attempts "
+                "closed by an explicit revert/reject are 'exact' regardless "
+                "of the window. Default 10080 (7 days)."
             ),
         ),
     ] = 10080,
     limit: Annotated[
         int,
-        Field(default=20, ge=1, description="Maximum number of results."),
+        Field(default=20, ge=1, le=_MAX_LIMIT, description="Maximum number of results."),
     ] = 20,
 ) -> list[dict]:
     """Prior change attempts on an entity, each with an inferred outcome.
@@ -839,20 +844,25 @@ def prior_attempts(
     rejected approach.
 
     Each result is a change event plus the trail fields: `outcome`
-    ("reverted" — a later removal on the path; "reopened" — reverted but a
-    later supersede re-opened it; "active"), `confidence` ("proximity_high"
-    / "proximity_low"), `outcome_reasoning` (WHY it was rejected),
+    ("reverted" — a later removal on the path; "reopened" — closed but a
+    later supersede re-opened it; "rejected" — a standalone `reject` event
+    that closed no earlier attempt, surfaced as its own row whose reasoning
+    IS the record; "active"), `confidence` ("exact" — the attempt was closed
+    by an explicit revert/reject, or the row is a standalone rejection;
+    "proximity_high" / "proximity_low" — the add->remove window heuristic
+    for implicit removals), `outcome_reasoning` (WHY it was rejected),
     `superseded_by` + `supersede_reasoning` (the re-open, when present), and
-    `current_status` — the entity's standing now. Treat "reverted" as
-    "don't repeat this without a supersede"; "reopened" means the old
-    revert no longer stands. Together they read: tried → reverted →
+    `current_status` — the entity's standing now. Treat "reverted" and
+    "rejected" as "don't repeat this without a supersede"; "reopened" means
+    the old verdict no longer stands. Together they read: tried → reverted →
     re-opened. Templated and deterministic — no LLM call; pull-only.
 
     Conservative by design — `min_confidence` defaults to "proximity_high",
     so an empty list (nothing clearly tried-and-rejected) is the normal,
-    preferred answer over a speculative false positive. Pass
-    `min_confidence="proximity_low"` to widen recall. Rows carry
-    `match_type` ("exact" / "substring" / "fuzzy") and `similarity`.
+    preferred answer over a speculative false positive; "exact" rows always
+    clear that default floor. Pass `min_confidence="proximity_low"` to widen
+    recall. Rows carry `match_type` ("exact" / "substring" / "fuzzy") and
+    `similarity`.
     """
     storage = get_storage()
     storage.record_tool_call("prior_attempts", entity_path=entity_path)
@@ -865,42 +875,17 @@ def prior_attempts(
             {"error": "min_confidence must be 'proximity_high' or 'proximity_low'"}
         ]
     results: list[dict] = []
-    if entity_path or description:
-        results = storage.get_prior_attempts(
-            entity_path=entity_path,
-            query=description,
-            min_confidence=min_confidence,
-            window_minutes=window_minutes,
-            limit=limit,
-        )
-    if fuzzy:
-        from . import semantic
-
-        try:
-            results += semantic.fuzzy_prior_attempts(
-                storage,
-                fuzzy,
-                min_confidence=min_confidence,
-                window_minutes=window_minutes,
-                limit=limit,
-                exclude_paths={r["entity_path"] for r in results},
-                exclude_ids={r["id"] for r in results},
-            )
-        except (semantic.SemanticUnavailable, semantic.IndexMissing) as e:
-            existing_paths = {r["entity_path"] for r in results}
-            fallback = [
-                r
-                for r in storage.get_prior_attempts(
-                    query=fuzzy,
-                    min_confidence=min_confidence,
-                    window_minutes=window_minutes,
-                    limit=limit,
-                )
-                if r["entity_path"] not in existing_paths
-            ]
-            results = [
-                {"note": f"fuzzy matching unavailable ({e}); fell back to substring"}
-            ] + results + fallback
+    results, _notices = prior_attempts_payload(
+        storage,
+        entity_path=entity_path,
+        description=description,
+        fuzzy=fuzzy,
+        min_confidence=min_confidence,
+        window_minutes=window_minutes,
+        limit=limit,
+    )
+    # The notices are for a human terminal; the rows already carry the same
+    # information in their always-present `note` field.
     return results
 
 
@@ -929,25 +914,33 @@ def stale_decisions(
     ] = "",
     limit: Annotated[
         int,
-        Field(default=20, ge=1, description="Maximum number of results."),
+        Field(default=20, ge=1, le=_MAX_LIMIT, description="Maximum number of results."),
     ] = 20,
 ) -> list[dict]:
-    """Decisions due for a revisit — past their date, or with a triggered stale condition.
+    """Decisions due for a revisit — expired, past their date, or with a triggered stale condition.
 
-    Two deterministic rules. Date-based (`flag="revisit_due"`): events whose
-    `revisit_after` has passed AND the entity is still live (queried via
-    `blame`/`diff`/`prior_attempts` after the decision, or its changeset saw
-    later activity) — pure age alone never surfaces. Condition-based
-    (`flag="review_suggested"`): events whose `stale_when` text shares
-    keywords with a LATER change event — the named invalidation evidence may
-    have happened. Surfacing only: nothing is un-retired automatically;
-    follow up with a `supersede` if the condition really was triggered.
+    Three deterministic rules. Expiry-based (`flag="expired"`): events whose
+    `expires_when` condition fired, evaluated from local state only —
+    `date:` against now, `entity:PATH:changes` against the event log,
+    `library:NAME>=VERSION` against installed dist metadata; the pattern
+    kind that fired is in `expired_pattern`. A `library:` condition whose
+    dependency isn't locally observable surfaces as `flag="manual_review"`
+    instead of a guess; `manual:LABEL` never auto-fires. Date-based
+    (`flag="revisit_due"`): events whose `revisit_after` has passed AND the
+    entity is still live (queried via `blame`/`diff`/`prior_attempts` after
+    the decision, or its changeset saw later activity) — pure age alone
+    never surfaces. Condition-based (`flag="review_suggested"`): events
+    whose `stale_when` text shares keywords with a LATER change event — the
+    named invalidation evidence may have happened. Surfacing only: nothing
+    is un-retired automatically; follow up with a `supersede` if the
+    condition really was triggered.
 
     Each result is the change event plus `flag`, `revisit_due`,
     `days_overdue`, `active_use_signals`, `matched_terms`,
-    `matched_event_id`, and a one-line `stale_reason`. Date-due rows first,
+    `matched_event_id`, `expires_status`, `expired_pattern`,
+    `expires_detail`, and a one-line `stale_reason`. Date-due rows first,
     most-overdue leading; filter by `entity_path`, `project`, or `agent`.
-    Templated and deterministic; no LLM call.
+    Templated and deterministic; no LLM call, no network.
     """
     storage = get_storage()
     storage.record_tool_call("stale_decisions", entity_path=entity_path)
@@ -997,7 +990,37 @@ _tighten_descriptions()
 # ---------------------------------------------------------------------------
 
 
-def main():
+def main() -> None:
+    """Console-script entry point: start the MCP server on stdio.
+
+    Handles ``--version`` / ``--help`` before starting, because the natural
+    way to check that a pinned install resolved — ``uvx --from
+    selvedge==X selvedge-server --version`` — otherwise silently starts
+    serving, which looks like a hang when stdin is a terminal.
+    """
+    argv = sys.argv[1:]
+    if argv:
+        # stderr, never stdout: stdout is the MCP frame channel.
+        if argv[0] in ("-V", "--version"):
+            print(f"selvedge-server {__version__}", file=sys.stderr)
+            sys.exit(0)
+        if argv[0] in ("-h", "--help"):
+            print(
+                f"selvedge-server {__version__}\n\n"
+                "Runs the Selvedge MCP server over stdio. Takes no arguments —\n"
+                "MCP hosts launch it directly. For the CLI, use `selvedge --help`.\n\n"
+                "  -V, --version   print the version and exit\n"
+                "  -h, --help      print this message and exit\n",
+                file=sys.stderr,
+            )
+            sys.exit(0)
+        print(
+            f"selvedge-server: unexpected argument {argv[0]!r} "
+            "(this binary takes none; see --help)",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
     # Configure structured logging once per process. Verbosity is controlled
     # by SELVEDGE_LOG_LEVEL (default WARNING).
     configure_logging()

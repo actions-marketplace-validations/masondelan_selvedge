@@ -849,8 +849,8 @@ github.com).
   require a second migration. Documented in v0.3.8's release notes.
 
 ### Phase 2.15 — Agent Trace export interop (v0.3.9)
-> Selvedge becomes a compatible **producer** of [Agent Trace](https://github.com/cursor/agent-trace),
-> the open RFC (Cursor + Cognition AI, Jan 2026) for AI code
+> Selvedge becomes a **producer** of [Agent Trace](https://agent-trace.dev/),
+> the open RFC (Cursor, Jan 2026) for AI code
 > attribution traces. **Pulled forward from Phase 3.2 (v0.4.2).** The
 > exporter was originally scheduled for the post-backend window, but the
 > standard gained backing (Cloudflare, Vercel, Google Jules, Amp,
@@ -893,10 +893,10 @@ github.com).
       `trace_record_to_event`, `extract_line_ranges`,
       `events_to_trace_records`, `validate_trace_record`) plus a vendored
       v0.1.0 JSON Schema (`selvedge/exporters/agent_trace_schema.json`).
-- [x] **Tests** — `test_agent_trace_export.py` (25): round-trip, non-file
+- [x] **Tests** — `test_agent_trace_export.py` (35): round-trip, non-file
       entity preservation, line-range extraction, collapse-by-session,
       reasoning-quality passthrough, schema validation, CLI integration.
-      Over the ≤20 Phase 3.2 budget by 5 — called out in the CHANGELOG.
+      Over the ≤20 Phase 3.2 budget by 15 — called out in the CHANGELOG.
 
 #### Risks acknowledged & mitigations
 
@@ -910,15 +910,34 @@ github.com).
   so it carries none of the v0.4.x backend/rename risk. The displaced
   developer-ergonomics surface is re-homed in Phase 2.22, not dropped.
 
-### Phase 2.16 — Config + advanced retention (v0.3.10)
-> First-class `.selvedge/config.toml` lands here, paired with the
-> destructive prune path (which has needed somewhere to read events
-> retention from) and event-size bounds (which has needed somewhere
-> to read truncation limits from). All three features chain on
-> config.toml; deferring config.toml from v0.3.5 lets the grammar
-> settle in one release rather than expanding it across five.
-> Theme: *configuration as a foundation, with the dependent features
-> riding alongside.*
+### Phase 2.16 — Config + delivery (v0.3.10)
+> **A deliberate two-theme release — the second exception to the
+> single-theme rule and, like v0.3.6, explicitly not precedent.**
+> The config half was already queued here: first-class
+> `.selvedge/config.toml`, paired with the destructive prune path
+> (which needs somewhere to read events retention from) and
+> event-size bounds (which need somewhere to read truncation limits
+> from). All three chain on config.toml; deferring config.toml from
+> v0.3.5 lets the grammar settle in one release rather than
+> expanding it across five.
+>
+> The delivery half responds to the strongest external critique of
+> the read path: two independent 2026 papers — "Delivery, Not
+> Storage" (arXiv 2607.20972) and PROJECTMEM (arXiv 2606.12329) —
+> measured pull-model memory tools going unused (zero voluntary
+> memory operations in 114 turns, pre-seeded store) while
+> deterministic injection landed every time. Selvedge already ships
+> the gate half: the v0.3.9.1 PreToolUse hook blocks re-edits of
+> reverted entities with the prior reasoning inlined in the block
+> message. What's missing is delivery when there is nothing to veto
+> — at session start, and at the moment compaction destroys the
+> session's reasoning. The two halves ship together rather than
+> renumbering every downstream phase (that trade was already
+> rejected once, 2026-05-10) — the delivery items are small,
+> hook-shaped, and tool-count-neutral, and the config and delivery
+> commit series stay separate so either half can revert alone.
+> Theme: *the memory comes to the agent, and the store gets its
+> dials.*
 
 - [ ] **`.selvedge/config.toml`** — first-class project config,
       read on every entry point. Houses `retention_days_events`
@@ -951,10 +970,112 @@ github.com).
       surfacing.** Warns when DB exceeds `db_size_warn_mb`; doctor's
       config-precedence output shows the source of each effective
       setting (the same shape as the existing DB-path precedence).
+- [ ] **`redaction_patterns` in config.toml + warn-never-reject
+      secret-shape check.** The cross-cutting risk register
+      ("Reasoning text is stored verbatim…") names v0.3.10 as this
+      mitigation's durable endpoint. A small conservative default
+      set of secret-shaped patterns (key-like strings, bearer/token
+      shapes), extendable via `redaction_patterns` in config.toml,
+      checked at `log_change` write time into the existing
+      `warnings` list — warn, never reject, same posture as the
+      reasoning-quality validator — plus a `doctor` row that scans
+      stored reasoning/diffs and reports hits. No new dependency,
+      no new result type.
+- [ ] **Session-start delivery hook.** New hook entry point
+      (following the existing hooks CLI convention from
+      `selvedge/hooks/`) that emits a compact, deterministic digest
+      when a session begins, via the harness's context-injection
+      output: decisions due for revisit, currently-reverted
+      entities with prior attempts, most recent changesets.
+      **Quiet by default** — emits nothing when there is nothing to
+      say, hard size cap (config.toml key), templated output only.
+      Registered in the plugin's hook config and offered by
+      `selvedge setup`. This is the injection channel that needs no
+      veto — the counterpart to the PreToolUse gate, and the direct
+      answer to the measured pull-tool-goes-unused failure mode.
+- [ ] **Pre-compact flush hook.** Fires before the harness compacts
+      context — the moment session reasoning is destroyed — and
+      reminds the agent to `log_change` decisions made this session
+      that aren't yet in the store (referencing the session's
+      touched-but-unlogged watched entities where the hook session
+      state can supply them). **Advisory only — never blocks
+      compaction.** The hook API allows a veto; Selvedge doesn't
+      use it (false-block discipline). Verify the exact output
+      fields against the current Claude Code hooks docs at
+      implementation time — the hook surface moves faster than its
+      docs.
+- [ ] **`selvedge export --format markdown`** — human-readable,
+      deterministically-ordered digest of the store (decisions
+      grouped by entity, reverted/rejected paths surfaced first,
+      stable heading anchors), designed to be committed next to
+      `.selvedge/` so captured intent is reviewable in any diff
+      viewer. The direct answer to the ".selvedge is a binary,
+      non-reviewable artifact" critique. Templated, zero-LLM, no
+      new MCP tool.
+- [ ] **One canonical description, everywhere, enforced.** The repo
+      carries four different one-liners and none is canonical:
+      `pyproject.toml` (old "Change tracking for AI-era codebases"
+      line — and its `description` becomes the PyPI summary, which
+      downstream directory cards echo verbatim), `server.json`,
+      `manifest.json` / `.claude-plugin/plugin.json` (long variant
+      — `manifest.json`'s copy still embeds "New in v0.3.9.2"),
+      and `npm/package.json` (a fourth variant that leads with the
+      blame metaphor and "captured live" — the two framings
+      `docs/positioning.md` explicitly demotes);
+      `.claude-plugin/marketplace.json` uses the old line in both
+      fields. Fix at the root: derive the
+      canonical short line from `docs/positioning.md` approved
+      phrasing, carrying the terms searchers actually use (decision
+      provenance, blame, rejected approaches, audit trail, the
+      "why"), and set it identically in `pyproject.toml`,
+      `server.json`, `.claude-plugin/plugin.json`,
+      `.claude-plugin/marketplace.json`, and `npm/package.json`.
+      The `manifest.json` long variant may elaborate but must
+      contain the canonical line and no release-specific "New in
+      vX" text. **Enforced like version sync**: a description-sync
+      test beside `test_version_sync_across_manifests`, plus an
+      assertion that no manifest description embeds "New in v".
+      Same discipline for the README CI snippet: the
+      `uses: masondelan/selvedge@vX.Y.Z` action pin joins the
+      version-bump surfaces with a hygiene test grepping it
+      against the current version — it sat at v0.3.9 through
+      three point releases, stale and (post-mcp-2.0)
+      non-installable.
+- [ ] **Registry latest-pointer fix rides the version number.**
+      The official registry's latest-resolution is semver-shaped
+      and can't rank four-segment PEP 440 releases above `0.3.9`,
+      so `?version=latest` serves 0.3.9 — the one release that
+      dies at import (unbounded `mcp>=1.0.0` resolves mcp 2.0.0,
+      which removed `mcp.server.fastmcp`). The most authoritative
+      directory is routing every "latest" resolver around the fix
+      that 0.3.9.3 exists to deliver. Publishing three-segment
+      0.3.10 is the durable correction. Post-publish check is
+      mandatory: confirm the registry marks 0.3.10 `isLatest`;
+      if it doesn't, file upstream with the version list as the
+      repro.
+- [ ] **Positioning rollout (release-blocker, v0.3.7 pattern).**
+      `docs/positioning.md` (2026-07-26) is the source of truth:
+      commit it; reorder the README hero + "How Selvedge compares"
+      (rejected paths lead; append-only testimony the wedge;
+      determinism table stakes in the local-first tier — see
+      positioning.md's 2026-08-06 OpenLore update; liveness
+      demoted); correct the Git AI mechanism row (agent-invoked
+      checkpoint → Git notes, not hooks); disambiguate the two
+      AgentDiffs by owner/URL; add the Origin / BlamePrompt URLs
+      the compare page references; state the posture line —
+      *local-first by default, team-server by choice, zero-LLM
+      always* — in the README and this doc's non-goals. Site PR
+      follows as the propagation step.
 - [ ] **Tests** — `test_config_precedence.py` (~8),
       `test_prune.py::test_cron_footgun_yes_without_destructive_env_errors`
       and the events-prune suite (~10),
-      `test_event_size_bounds.py` (~6). Soft budget: ≤25 new tests.
+      `test_event_size_bounds.py` (~6), redaction warn-path (~5),
+      `test_hooks_sessionstart.py` / `test_hooks_precompact.py`
+      (~12: quiet-when-empty, size cap, lazy-import latency budget,
+      advisory-not-veto), `test_export_markdown.py` determinism +
+      anchor stability (~6). Soft budget: **≤45 new tests** — an
+      overrun against the standard ≤25, called out per the budget
+      discipline because two themes share the release.
 
 #### Risks acknowledged & mitigations
 
@@ -975,6 +1096,46 @@ github.com).
 - **Truncation silently losing high-stakes reasoning**: surfaced as
   validator warning at write time; `selvedge stats` counts
   truncated events so the pattern is visible.
+- **Injection noise**: "Why Git Is the Memory Solution" (arXiv
+  2607.14390) measures ungated episode injection degrading good
+  answers. The session-start digest is relevance-gated (due /
+  reverted / recent only), size-capped, and silent when empty —
+  delivery inherits the same precision-over-recall posture as the
+  gate.
+- **Hook latency compounding**: two new hooks must not reintroduce
+  the import tax issue #20 removes. Both follow the lazy-import
+  discipline (heavy imports below the nothing-to-do early return),
+  each with a latency assertion in its test suite.
+- **Pre-compact veto misuse**: the hook API can block compaction;
+  Selvedge never does. Advisory-only is asserted in tests.
+- **Two-theme rollback blast radius**: the acknowledged cost of the
+  combine — mitigated by the config half and the delivery half
+  landing as separate atomic commit series, so either can be
+  reverted without dragging the other.
+- **Redaction false positives**: warn-never-reject, and the default
+  pattern set ships conservative. A missed secret shape costs a
+  warning that didn't fire; a false warning on every write teaches
+  agents to ignore the warnings list.
+
+> **Sequencing after v0.3.10 (noted 2026-08-06, post-OpenLore).**
+> The order below holds, deliberately re-affirmed: **v0.3.11 (2.17)
+> ships next** — staleness is the least-crowded, best-evidenced half
+> of active memory, and OpenLore's `verify_claim(decision-current)`
+> independently converging on decision-currency checking is
+> validation, not preemption. **v0.3.12 (2.18) gains urgency**: its
+> append-only test and CI-verified context-cost bound are exactly
+> the two claims that separate Selvedge from the deterministic
+> newcomer — they should be machine-checkable before comparison copy
+> leans on them. One order decision considered and declined: pulling
+> 2.23 (cross-harness) ahead of cross-repo (2.19/2.20) — OpenLore is
+> not capture-based, so it adds no new capture-coverage pressure;
+> revisit with adoption signal at the v0.3.12 ship. 2.24
+> (SelvedgeBench) stays last before Phase 3, on purpose: the
+> benchmark's memory arm *requires retained failures* — a store that
+> purges rejected decisions structurally cannot power it — so the
+> bench is both the proof of the wedge and the consumer of 2.17's
+> `reject`/`revert` events and 2.18's trust tiers, which must ship
+> first.
 
 ### Phase 2.17 — Active memory v2 / semantic (v0.3.11)
 > The pattern-based half of active memory. The `expires_when` column
@@ -983,8 +1144,25 @@ github.com).
 > change_types and the `prior_attempts` outcome-classifier upgrade
 > that consumes them. No new migration. Theme: *abandoned
 > alternatives are first-class events.*
+>
+> External convergence (2026-08-06): OpenLore ships
+> `verify_claim(decision-current)` — decision-currency checking,
+> independently arrived at. Validates this phase's bet. Selvedge's
+> evaluator stays log-derived (entity events, not parsed code), per
+> the non-goals.
+>
+> Folded in from the v0.3.10 release-thread feedback (dev.to,
+> 2026-08), value-gated per the discipline above: the
+> PreCompact/digest invariants and the seeded regression fixture
+> (Zira), the capture-time `stale_when` nudge (Skillselion), and
+> the digest selection-order contract (Rulestack). The public
+> replies on that thread commit the first two clusters to this
+> release. The thread's fourth idea, a PR-review importer
+> (Nyx533), is parked in the Future work appendix with
+> promote-when conditions — coverage argument accepted, current
+> build shape refused on the zero-network and determinism lines.
 
-- [ ] **`expires_when` evaluation in `stale_decisions`** — column
+- [x] **`expires_when` evaluation in `stale_decisions`** — column
       exists since v0.3.8; v0.3.11 ships the evaluator. **Closed
       grammar in v1** (NOT free-form): `library:NAME>=VERSION`
       (revisit when a named dependency hits a version),
@@ -996,7 +1174,7 @@ github.com).
       deliberately, versioned in this doc. Patterns chosen because
       they can be evaluated from local state only — no network, no
       LLM.
-- [ ] **New `change_type` values: `reject` and `revert`** — added
+- [x] **New `change_type` values: `reject` and `revert`** — added
       to the `ChangeType` enum. *(Update: `revert` shipped early in
       v0.3.9.1 — the git-history importer needed it; see CHANGELOG.
       `reject` remains this phase's item, alongside `supersede`
@@ -1012,22 +1190,104 @@ github.com).
       reasoning-quality validator gets a `reject`-specific rule
       that encourages reasoning to name *what was rejected* and
       *what was chosen instead*.
-- [ ] **`prior_attempts` outcome-classifier upgrade** — proximity
+- [x] **`prior_attempts` outcome-classifier upgrade** — proximity
       heuristic from v0.3.7 becomes a tiebreaker; explicit
       `reject`/`revert` events become the high-confidence tier
       directly. No API change for callers; existing
       `confidence: proximity_high` results now sometimes come back
       as `confidence: exact` instead.
-- [ ] **`tests/test_prompt.py` update** — `PROMPT_BLOCK` change for
+- [x] **`tests/test_prompt.py` update** — `PROMPT_BLOCK` change for
       `reject`/`revert` adoption ships in this PR. The sentinel-
       bracketed `--install` path must continue to work idempotently
       across the new content.
-- [ ] **Tests** — `test_expires_when_grammar.py` covering each
+- [x] **PreCompact invariants** *(release-thread feedback: Zira;
+      serves **Robust** — the handoff between sessions is exactly
+      the "trusting captured intent six months later" surface)* —
+      two contracts the current behavior implies but nothing
+      asserts. (a) Repeat-fire stability: two consecutive
+      compactions with no store change emit byte-identical
+      reminders, and the reminder goes quiet for an entity once its
+      `log_change` lands (the reminder is already re-derived from
+      store state per fire; the test turns that from an
+      implementation detail into a contract). (b) The reminder
+      distinguishes "edited entity with no log" from "log exists
+      but was truncated" — the v0.3.10 size-bound markers
+      (`…[truncated NNKB]`) make the truncated case detectable, so
+      name it instead of lumping it with the unlogged case. Zero
+      new surface: tests plus one reminder line.
+- [x] **SessionStart digest regression fixture** *(release-thread
+      feedback: Zira; serves **Robust** — failure modes observable,
+      determinism asserted rather than assumed)* — seed a store
+      with a reverted decision, render the digest, and assert: the
+      dead path is named, the byte cap holds on a line boundary,
+      and a supersede landing between seed and render yields a
+      digest that names exactly one effective verdict (the
+      digest-boundary race, made deterministic as a fixture). This
+      is the mechanical half of the three-arm comparison from the
+      thread; the model-behavior half (does injection measurably
+      change the agent's path) is deliberately deferred to Phase
+      2.24's delivery-mode arms, where it gets a control — model
+      behavior does not belong in this suite.
+- [x] **`stale_when` capture nudge** *(release-thread feedback:
+      Skillselion — "the reason a decision was made is also the
+      condition under which it should die"; serves **Robust** — a
+      rejection stored without its invalidating condition is data
+      that silently rots — and **Easy to use** — guidance lands at
+      capture time inside the existing flow, no new tool, no new
+      flag)* — when a `revert` or `reject` event is logged with no
+      `stale_when` and no `expires_when`, the reasoning-quality
+      validator suggests recording the invalidating condition.
+      Warns, never rejects — same posture as the secret-shape
+      warnings. Rides the same three adoption surfaces this phase
+      already touches (docstring, PROMPT_BLOCK, validator). Digest
+      rows whose `stale_when` matched present as *re-examine*
+      rather than a bare *reverted* — presentation only; the
+      verdict itself never mutates, append-only stays append-only,
+      a human (or agent) still closes the loop with `supersede`.
+- [x] **Digest selection order as documented contract** *(release-
+      thread feedback: Rulestack; serves **Robust** — predictable,
+      observable behavior under growth)* — the digest is bounded by
+      construction (5/section + `digest_max_bytes`), so store
+      growth changes *which* five, not *how many*. Today the order
+      is most-overdue-first + recency; v0.3.11 documents that order
+      in the hook docstring and pins it with a test, so "why did
+      this decision surface and not that one" has a stable answer.
+      The speculative half — a deterministic ranking cut over the
+      active-use signals `get_stale_decisions` already computes —
+      is *not* a ship item here: Phase 2.24's delivery-mode arms
+      measure whether ranking moves failure-repeat rate at all
+      before any ranking design is entertained. No semantic or
+      prompt-conditioned ranking while the measurement is absent.
+- [x] **Tests** — `test_expires_when_grammar.py` covering each
       recognized pattern + a rejection case per malformed shape
       (~8), `test_active_memory.py` extension for `reject`/`revert`
       round-trip + classifier upgrade (~10), `test_prompt.py`
       update (~3), `test_public_api.py` extension for new enum
-      values (~2). Soft budget: ≤25 new tests.
+      values (~2), `test_hooks_precompact.py` repeat-fire +
+      truncation-distinction (~6), `test_hooks_sessionstart.py`
+      seeded fixture + supersede-boundary (~5), validator nudge
+      (~3). Soft budget: ≤40 new tests (raised from ≤25 to absorb
+      the release-thread cluster).
+
+> **Pulled forward into this phase (noted 2026-08-29).** The
+> tamper-evidence hash chain — design (d) of
+> `docs/design/tamper-evidence-proposal.md`: a SHA-256 chain over
+> an asymmetric 17-field cut of the events columns (everything
+> except late-bound `git_commit`), stored in a sidecar
+> `event_chain` table with `amend`/`tombstone` boundary records for
+> the two legitimate mutators — ships in **v0.3.11** rather than
+> waiting for 2.18's verifiable-claims theme, where its
+> `test_append_only.py` sibling still lives, or for an unscheduled
+> slot. With it come two new `selvedge verify` checks
+> (`chain_intact`, must-fail; `chain_coverage`, warn-only) and the
+> SEP-3004 §2.7-shaped attestation manifest. The chain brings ~33
+> tests of its own (`tests/test_tamper_evidence.py` — the review
+> pass added threading-attack, transactional-coupling, and
+> mixed-prune cases on top of the §10 plan's ~25), on top of a
+> phase already at its raised ceiling — so v0.3.11 **overruns the
+> ≤40 soft budget deliberately**, and the release notes call the
+> overrun out, per the budget discipline in `CLAUDE.md` and the
+> risk register below.
 
 #### Risks acknowledged & mitigations
 
@@ -1090,6 +1350,59 @@ github.com).
       enforcement remains deferred (no version commitment) until
       telemetry shows what natural reasoning-quality distributions
       look like — Goodhart-trap defense.
+- [ ] **Context-cost claims, CI-verified.** `scripts/schema_tax.py`
+      wired into CI as a drift guard (`--max`, already used
+      locally) and `docs/coding-agents.md` finished as the
+      published context-cost page: the MCP tool surface measured
+      (~2.6–3.4k tokens resident), the CLI path's ~zero static
+      cost, and every public number stated as a CI-verified bound
+      regenerated by the script — not a hand-measured hero figure.
+      This is a positioning claim made machine-checkable, which is
+      this phase's whole theme. What replicates in the 2026
+      literature is cost/latency at accuracy parity, so the
+      economics page *is* the evidence surface.
+- [ ] **`dev.selvedge` namespace as a stable contract; upstream
+      dead, exporter kept frozen.** The v0.3.9 Agent Trace exporter
+      already emits reasoning + entity provenance under
+      `metadata["dev.selvedge"]`. Document that namespace as a
+      versioned public contract in `docs/agent-trace-interop.md`
+      (field-by-field, semver'd) — that part stands regardless,
+      for consumers of our own exports. Upstream is now **gone**, not
+      merely parked: `github.com/cursor/agent-trace` returns HTTP 404
+      as of 2026-08-10 (deletion or made-private, not a rename; the
+      steward, Cursor/Anysphere, is mid-acquisition by SpaceX). The
+      spec + schema survive frozen at agent-trace.dev; the launch
+      coalition has scattered (git-ai left for its own Git AI Standard
+      v3.0.0). **Decision 2026-08-11 (keep + demote):** keep the
+      shipped exporter/importer frozen — dependency-free, offline, its
+      output stays valid — but stop marketing it as a live multi-vendor
+      standard; it is now just a portable, documented export format. No
+      wake condition remains; if an attribution standard reconsolidates
+      later it will be a different wire format, so retention is
+      optionality, not a hedge on this one. Removal was considered and
+      rejected: it would break a shipped CLI surface for ~zero runtime
+      saving. See `docs/agent-trace-interop.md` § Resilience and
+      `docs/outreach/agent-trace-listing.md`.
+- [ ] **`test_append_only.py` — the retention claim,
+      machine-checkable.** Asserts no code path deletes `reject` /
+      `revert` / superseded events except the destructive-gated
+      prune (confirmation prompt + `SELVEDGE_DESTRUCTIVE=1`, from
+      v0.3.10). Added 2026-08-06: the moment append-only retention
+      became the category differentiator (the deterministic
+      newcomer purges rejected decisions after sync — verified at
+      source) is the moment it needs a test. Same theme as the
+      no-network test: the positioning claim, backed by CI.
+      *(Update 2026-08-29: this item's tamper-evidence sibling
+      landed early — v0.3.11 ships the hash chain from
+      `docs/design/tamper-evidence-proposal.md` design (d), with
+      `chain_intact`/`chain_coverage` verify checks and
+      `tests/test_tamper_evidence.py`; see the pulled-forward note
+      under Phase 2.17. So the silent-deletion half of the
+      retention claim is already machine-checkable: a bare
+      `sqlite3` deletion of a chained row now fails verify. This
+      item's remaining scope is the code-path assertion — no
+      Selvedge path deletes `reject`/`revert`/superseded events
+      except the destructive-gated prune.)*
 
 ##### Git-import provenance + trust tiers
 > Follow-up to the v0.3.9.1 git-import feature, from design feedback on the
@@ -1155,6 +1468,14 @@ github.com).
       entity extraction with class-context, miss-rate diff (~15).
       Soft budget: ≤35 new tests (raised from the interop items'
       ≤20 to absorb the git-import cluster).
+
+      *(A PR-review importer — the "review threads are the unmined
+      half" idea from the v0.3.10 release thread — was considered
+      for this cluster and parked in the Future work appendix: as
+      currently conceivable it strains two core lines at once, the
+      zero-network core and deterministic precision-over-recall.
+      The appendix entry carries the promote-when conditions so the
+      idea isn't lost.)*
 
 #### Risks acknowledged & mitigations
 
@@ -1388,6 +1709,126 @@ github.com).
   final relationship to the `summary` MCP tool with the CLI surface
   already in hand.
 
+### Phase 2.23 — Capture coverage: cross-harness delivery (v0.3.17)
+> The delivery loop (gate + session-start + pre-compact) is
+> Claude-Code-shaped as of v0.3.10. This phase ports the
+> capture/delivery contract to other harnesses, answering the one
+> real coverage gap in the capture story: an agent that never calls
+> the tool never writes the memory, and a harness with no hook wired
+> never gates or delivers. Cursor first — its hooks API is shipped
+> and documented, with pre-execution events and completed-thought
+> surfaces. Microsoft's Agent Host Protocol second, as an explicit
+> spike — a DRAFT protocol carrying a totally-ordered event stream
+> across four harnesses (Copilot / Claude / Codex / ACP), where one
+> integration covers all four but "breaking changes expected" is in
+> the spec's own words. Theme: *same store, same discipline, more
+> harnesses.*
+
+- [ ] **Adapter contract doc** — what a harness must expose for
+      capture/delivery parity: a pre-write gate point, a
+      session-start injection point, a pre-destruction (compact)
+      point, and a place to run the `selvedge` CLI. Written against
+      the harnesses surveyed; becomes the checklist any new adapter
+      PR fills in, so adapters accrete against a contract instead
+      of ad hoc.
+- [ ] **Cursor hooks adapter** — gate + delivery parity where
+      Cursor's hook surface allows, wiring the existing hooks CLI
+      into Cursor's hook config the way the plugin does for Claude
+      Code. `selvedge setup` and the 2.22 setup-detection version
+      contract learn the Cursor hook config path.
+- [ ] **AHP watcher — a spike, explicitly.** Evaluate what
+      *deterministic* capture and delivery the AHP event stream
+      supports: ordered tool/file events are low-tier provenance
+      (the 2.18 trust-tier language applies — derived events, not
+      testimony), and the protocol's channels may carry injection.
+      Anything that degrades into inferring decisions from events
+      is out — that's the LLM-shaped hole the non-goals forbid.
+      Timeboxed; ends in a written promote-or-park verdict either
+      way.
+- [ ] **Tests** — adapter-contract conformance suite for the
+      Cursor path (~15), spike artifacts excluded from the suite.
+      Soft budget: ≤25 new tests.
+
+#### Risks acknowledged & mitigations
+
+- **AHP protocol churn**: DRAFT status with breaking changes
+  expected — hence spike-classified, no ship commitment, verdict
+  written down either way so the defer is visible.
+- **Cursor config path drift**: third-party config paths treated as
+  a versioned contract (the 2.22 mechanism), surfaced by doctor as
+  WARN with a remediation hint.
+- **Adapter sprawl**: the contract doc gates new adapters; a
+  harness that can't meet the contract gets a documented partial
+  integration, not a bespoke fork of the hook logic.
+
+### Phase 2.24 — SelvedgeBench: failure-avoidance evaluation (v0.3.18)
+> No published benchmark isolates "given memory of a prior failed
+> attempt, does the agent avoid repeating it?" on real repos with a
+> memory-ablated control — the closest prior art (BenchTrace's
+> failure-avoidance-rate metric, arXiv 2605.29225) stops at
+> reflection quality. A first-of-kind claim is available, and the
+> bar for 2026 reviewers is known: a token-matched control arm and
+> reported write-path cost, because three independent 2026 studies
+> found memory modules failing token-matched baselines on accuracy
+> while cost/latency-at-parity results replicate. This phase is
+> also the honest test of the entity-granularity bet: fine-grained
+> memory organization is unoccupied territory with a measured
+> warning attached (arXiv 2604.27003 — strong forward transfer can
+> coexist with induced forgetting). Measure it before it becomes a
+> headline claim. Theme: *the claim, measured, against a control.*
+
+- [ ] **Task substrate** — failed-attempt scenarios derived from
+      real repository histories (revert-then-retry cycles; the 2.18
+      git-import trust-tier work supplies exactly these,
+      re-derivably) plus tasks in the style of the public
+      code-agent benchmarks.
+- [ ] **Metrics** — failure-repeat rate with memory, memory-ablated,
+      and token-matched-context arms; write-path token and latency
+      cost reported alongside every result, not in an appendix.
+- [ ] **Delivery-mode ablation** *(v0.3.10 release-thread feedback:
+      Zira; serves **Robust** in this phase's own register — "the
+      claim, measured, against a control": the delivery claim is
+      the release's headline and currently rests on two external
+      papers)* — a second axis crossing the memory arms: the same
+      seeded store delivered three ways — deterministic injection
+      (SessionStart digest on), pull-only (MCP tools available, no
+      injection), and no delivery. Per arm: failure-repeat rate,
+      digest bytes added, false-positive digests (digest surfaced,
+      task unrelated — the relevance-gating claim, measured), and
+      time-to-first-tool-call. This is the in-repo replication of
+      the "Delivery, Not Storage" result the release leans on, and
+      the measurement that decides whether Phase 2.17's
+      selection-order contract ever grows a ranking step. Lives in
+      the bench harness; the zero-LLM core is untouched.
+- [ ] **Harness placement** — separate repo or `bench/` directory,
+      decided at spike start (separate repo keeps the core
+      dependency footprint clean). CLI support lands in the package
+      only if the bench needs a stable export surface that doesn't
+      already exist.
+- [ ] **Entity-granularity ablation** — the same tasks run at
+      file-level vs entity-level memory, so the granularity claim
+      gets a number attached (in either direction).
+- [ ] **Written result, whatever the outcome** — including a
+      negative or mixed result. Audience: the SE-research cluster
+      measuring agent-context decay and the agent-memory workshop
+      venue that now exists for exactly this.
+- [ ] **Tests** — harness-internal; core-package test delta near
+      zero. Soft budget: ≤20.
+
+#### Risks acknowledged & mitigations
+
+- **Benchmarking your own product**: the memory-ablated and
+  token-matched control arms are the defense, plus full published
+  methodology and negative results shipping with the same
+  prominence as positive ones.
+- **Goodhart by construction**: the bench exists to measure, not to
+  market; if the number is bad, the number publishes and the
+  roadmap reacts — that is the point of running it before the
+  claim leads anywhere.
+- **Eval cost creep**: timeboxed passes, sample sizes stated up
+  front, and no leaderboard ambitions — one rigorous result beats
+  a maintained ranking.
+
 ### Phase 3 — Backend rewrite + tool rename (v0.4.0)
 > First release in the breaking-changes window. Bundles the storage
 > backend abstraction and the deferred MCP tool-name rename so users
@@ -1427,6 +1868,18 @@ github.com).
       `DEPRECATED_UNTIL_VERSION` is reached without the alias
       being removed. The "one minor cycle" deprecation promise is
       enforceable, not aspirational.
+- [ ] **`mcp` SDK 2.x migration.** Pinned `mcp<2.0.0` since
+      v0.3.9.3 (2.0.0 removed `mcp.server.fastmcp` and broke the
+      server at import). The 2026-07-28 protocol revision is a
+      stateless rewrite — initialize handshake and `Mcp-Session-Id`
+      removed, Roots and Sampling deprecated, MCP-native logging
+      deprecated in favor of OpenTelemetry, W3C Trace Context in
+      `_meta`. Selvedge's stdio-local posture is the least-affected
+      case, and SEP-2596 guarantees ≥12-month deprecation windows,
+      so the migration is not urgent — but it is breaking-shaped,
+      which makes this release (the declared breaking-change
+      window) its home. Migrate the server to the 2.x SDK here,
+      bundled with the other breaks.
 - [ ] **Tests** — `test_storage_protocol.py` for the contract
       (~12), `test_storage_pg.py` against a PostgreSQL test fixture
       (~15), `test_linked_projects.py` extension for the rewritten
@@ -1461,7 +1914,14 @@ github.com).
 
 - [ ] **HTTP REST API layer (FastAPI)** — exposes every MCP server
       operation over HTTP. Endpoint list reflects whatever the
-      v0.4.0 tool-consolidation review produced.
+      v0.4.0 tool-consolidation review produced. **Designed against
+      the 2026-07-28 stateless protocol core**: no session
+      affinity, every request self-contained, W3C Trace Context
+      accepted and propagated — the protocol has ceded
+      observability to OpenTelemetry, so the HTTP layer meets it
+      there rather than inventing a parallel scheme (the
+      decision-phase span mapping is tracked under "Standards
+      participation").
       **`test_http_protocol.py` is a release-blocker for v0.4.1** —
       boots a real `selvedge-server-http` subprocess (parallel to
       the existing `test_mcp_protocol.py`) and round-trips every
@@ -1516,7 +1976,7 @@ github.com).
       migration-imported events carry
       `metadata["dev.selvedge"].range_unknown: true` and an empty
       `files[]` rather than fabricating `[1, 1]` placeholders.
-- [x] **Tests** — `test_agent_trace_export.py` (25) shipped in v0.3.9.
+- [x] **Tests** — `test_agent_trace_export.py` (35) shipped in v0.3.9.
 
 #### Risks acknowledged & mitigations
 
@@ -1545,6 +2005,66 @@ github.com).
       `retention_days_tool_calls` settings shipped in v0.3.10)
 - [ ] Team/org management
 - [ ] Webhook events (Slack, PagerDuty, etc. on schema changes)
+
+---
+
+## Standards participation (no version assigned)
+
+Standards surfaces where Selvedge's data model fills a slot nobody
+occupies. Participation is public engineering work on external
+timelines, so it carries no version number — but each item names a
+concrete artifact, and progress gets reviewed at each release
+alongside the phase plan. Re-weighted 2026-08-06: one seat is live
+and fed, one is a watch item, one is parked.
+
+- **OpenTelemetry GenAI — `gen_ai.plan.internal`. The live seat;
+  first priority.** The semantic conventions define a plan span as
+  "the decision phase where an agent formulates a strategy before
+  executing it," with no attribute for the rationale content
+  itself; the repo is in Development status. The 2026-07-28 MCP
+  revision now actively feeds this convergence point: MCP's own
+  Logging capability is deprecated (SEP-2577, migration to stderr
+  or OpenTelemetry) and W3C trace context is adopted via SEP-414.
+  Decision-phase telemetry is consolidating on OTel with the
+  rationale content still unspecified. Artifact: a proposed
+  rationale-content attribute (or a documented mapping from
+  Selvedge events to the span), filed while the conventions are
+  still forming.
+- **MCP enterprise readiness / audit trails — a watch item, not a
+  seat.** The MCP 2026 roadmap names enterprise readiness as its
+  least-defined priority, scoped verbatim to "audit trails,
+  SSO-integrated authentication, gateway behavior, configuration
+  portability," expected to ship as Extensions (reverse-DNS
+  namespaces) rather than core spec. **No dedicated working group
+  exists for it** — the roadmap's "seeking enterprise
+  infrastructure leaders" line never became a formed WG. But the
+  earlier claim here that none of the project's groups is
+  audit-related was **wrong** (corrected 2026-08-29; caught by
+  `docs/design/tamper-evidence-proposal.md` §9): the **Security
+  Interest Group** exists, its charter contains the phrase
+  "tamper-evident," and its scope line reads "Auditability and
+  observability: requirements for tamper-evident records of what a
+  tool call did and under what authority, for compliance and
+  incident review" (`docs/community/interest-groups/security.mdx`).
+  Its Office Hours purpose list includes deployment reports, and
+  SEP-3004 does not currently appear on its Discussion Topics
+  table. Artifact: an audit-trail extension sketch under the
+  Extensions framework, drawing on the Phase 2.18 provenance
+  tiers — and the Security IG is the venue that exists today, so
+  the governance watch is for a *dedicated* enterprise-readiness
+  group forming, not for a table with no seats at all.
+- **Agent Trace — rationale-resolution namespace. Parked.** The
+  spec (v0.1.0, RFC) defines where AI code came from and points at
+  a `url` for the conversation, deliberately declining to define
+  what lives there — and the repo is dormant: 10 commits total,
+  the last on 2026-02-06, no tags or releases ever, producer
+  issue #32 unanswered since June. Selvedge has shipped
+  `metadata["dev.selvedge"]` since v0.3.9 and keeps shipping it;
+  the versioned namespace contract in
+  `docs/agent-trace-interop.md` gets written for consumers of our
+  own exports (Phase 2.18). The upstream proposal is parked with a
+  wake condition: the repo shows life (a release, a tag, sustained
+  commits).
 
 ---
 
@@ -1605,13 +2125,15 @@ release-scope restructure (2026-05-10) replaced 4 broad phases with
 | 2.13 | v0.3.7  | ≤ 40 new tests (entity foundation + wedge share the release) |
 | 2.14 | v0.3.8  | ≤ 25 new tests |
 | 2.15 | v0.3.9  | ≤ 20 new tests (Agent Trace export, pulled forward from 3.2; actual 25) |
-| 2.16 | v0.3.10 | ≤ 25 new tests |
-| 2.17 | v0.3.11 | ≤ 25 new tests |
-| 2.18 | v0.3.12 | ≤ 20 new tests |
+| 2.16 | v0.3.10 | ≤ 45 new tests (two-theme combine: config + delivery; overrun called out) |
+| 2.17 | v0.3.11 | ≤ 40 new tests (raised from ≤25 for the release-thread cluster; overrun by the pulled-forward tamper-evidence chain — called out in release notes) |
+| 2.18 | v0.3.12 | ≤ 35 new tests (raised to absorb the git-import cluster + context-cost CI) |
 | 2.19 | v0.3.13 | ≤ 30 new tests |
 | 2.20 | v0.3.14 | ≤ 25 new tests |
 | 2.21 | v0.3.15 | ≤ 15 new tests (conditional ship) |
 | 2.22 | v0.3.16 | ≤ 30 new tests (developer ergonomics, deferred from v0.3.9) |
+| 2.23 | v0.3.17 | ≤ 25 new tests (cross-harness adapters; spike work excluded) |
+| 2.24 | v0.3.18 | ≤ 20 new tests (bench harness-internal; core delta ~0) |
 | 3    | v0.4.0  | ≤ 50 new tests |
 | 3.1  | v0.4.1  | ≤ 30 new tests |
 | 3.2  | v0.4.2  | — (delivered early in v0.3.9 / Phase 2.15) |
@@ -1621,10 +2143,14 @@ typically a perf-regression suite (test_migrations_perf,
 test_linked_projects_perf) or a new protocol smoke test
 (test_http_protocol). Budget overruns aren't a failure; they're a
 visibility signal that the phase scope grew or that the test design
-needs review. Aggregate cap target at v0.4.2 ship: ~700 tests
-(versus ~500 in the original plan; the release-scope restructure
-shifted total test surface up because each release ships with
-narrower scope but the same coverage discipline).
+needs review. Aggregate reality check, 2026-08: the v0.3.9.x
+point-release series (hook, plugin, and the 2026-08-01 review
+closeout) landed outside the phase-budget system and put the suite
+at **826 by v0.3.9.3** — already past the old ~700 projection for
+v0.4.2. Revised aggregate expectation at v0.4.2 ship: ~1,000 tests,
+with the per-phase soft budgets above still governing *planned*
+feature work; point-release fix series are exempt but visible (each
+carries its count in the release notes).
 
 ### MCP tool count discipline
 
@@ -1680,13 +2206,89 @@ website-sync PR is friction. Automating that away gets more urgent as
 a result; the manual cadence stops being acceptable past ~v0.3.8 if
 the work hasn't been built.
 
+### The hook fails open on writes it cannot recognize — accepted
+
+Added 2026-08-01 after a full code-quality review.
+
+The PreToolUse gate can be walked past. A review reproduced all of these
+against the shipped binary: writing through a symlink whose target is a
+watched path, `python -c "open('migrations/x.sql','w')..."`, a heredoc into
+a watched file, and building the path from shell variables so no literal
+path token appears in the command. The v0.3.9.2 write-intent gate adds
+another class: a write performed by a command not on the writer list.
+
+**This is accepted, and it is the deliberate direction of the trade.** The
+module's stated posture is precision over recall — it must never block a
+tool call it does not have real evidence about. A missed write costs
+nothing but a missed prompt; a false block stops an agent mid-task, and
+the same review found three separate ways the gate was already producing
+false blocks (read-only Bash commands, a self-blocking remediation
+message, and phantom `reverted` verdicts from the SQL and git importers).
+Every one of those was worse for users than any of the bypasses.
+
+**What this means in practice**: the hook is a *nudge with teeth*, not a
+security control. It is not a sandbox and must never be described as one —
+anyone who can run Bash in the session can trivially write to any file.
+Its job is to catch the honest case where an agent is about to redo
+something that was already tried and reverted. Reviewers should reject any
+change that trades a false-block risk for tighter bypass coverage, and any
+copy that implies enforcement is complete.
+
+### Reasoning text is stored verbatim in a store that gets committed
+
+Added 2026-08-01 after a full code-quality review.
+
+Selvedge's value proposition is capturing *why* a change was made, in the
+agent's own words, at the moment it happens — and its distribution model
+is committing `.selvedge/selvedge.db` so a team shares one history. Those
+two facts together mean any secret that appears in a `reasoning` or `diff`
+string is committed to git, and stays in history after deletion.
+
+Nothing currently prevents this. `check_reasoning_quality` inspects length
+and genericness, not content; `doctor` and `verify` have no check for it;
+and `selvedge init` actively tells the user to commit `.selvedge/`. The
+canonical `entity_path` example in the tool docstrings is
+`env/STRIPE_SECRET_KEY`, which steers agents toward exactly the entities
+whose values are secrets. A review scanned the project's own committed
+store — 64 events, 12 secret and PII patterns — and found zero hits, so
+the risk is real but latent, not realized.
+
+**The verbatim capture itself is not negotiable** — sanitized or
+paraphrased reasoning would defeat the product.
+
+**Current mitigation (v0.3.10 — shipped).** No longer documentation. The
+graded plan is delivered: `selvedge/redaction.py` carries a conservative
+built-in set of secret shapes (vendor-prefixed keys, PEM headers, bearer
+tokens, `SECRET=<opaque>` assignments, credentialed connection strings),
+extendable per-project via `redaction_patterns` in `.selvedge/config.toml`.
+It runs at `log_change` write time on both surfaces and reports into the
+existing `warnings` list — **warn, never reject**, because a false positive
+that blocks a write loses the reasoning entirely, which is the failure this
+project exists to prevent. `selvedge doctor` carries the retrospective half:
+a row that scans stored reasoning and diffs, since the write-time check can
+never see what is already committed. Warnings name the *pattern label* only
+and never echo the matched value — echoing it would copy the secret into
+agent context and any transcript. No new dependency, no new result type, no
+LLM hop.
+
+What remains accepted: detection is shape-based and therefore incomplete. A
+secret that doesn't match a known shape still lands verbatim. Bare
+high-entropy strings are deliberately NOT matched — they hit commit SHAs,
+base64 fixtures and UUIDs far more often than secrets, and a warning that
+fires constantly is a warning nobody reads.
+
+**Discipline**: any feature that widens what gets captured automatically
+(richer diffs, transcript import, tool-output capture) must state in its
+PR description what it does about this. Widening capture without widening
+the mitigation is the failure mode.
+
 ### Maintainer-capacity check
 
 v0.3.5 → v0.4.2 spans roughly a year of solo-maintainer effort under
 the new release-scope discipline. The 2026-05-10 restructure traded
-4 broad phases for 14 narrower ones; calendar time is roughly similar
-but ship
-rate increases from ~5 releases per year to ~14 per year. Ship rate
+4 broad phases for 14 narrower ones (16 after the 2026-08-05
+additions of Phases 2.23 and 2.24); calendar time is roughly similar
+but ship rate increases from ~5 releases per year to ~14 per year. Ship rate
 is itself a defense — "actively maintained, fast-evolving" reads
 differently from "big-bang every quarter."
 
@@ -1713,6 +2315,12 @@ selvedge --version
 
 ## Non-goals (through Phase 2)
 
+- **Stated posture — local-first by default, team-server by choice,
+  zero-LLM always.** The Phase 3 / 3.1 / 4 track adds a team-server
+  *option*; it never changes the default. Written down here so the
+  roadmap can't quietly imply otherwise: the local, dependency-light,
+  deterministic single-user path stays the product, and every
+  backend/HTTP/hosted feature is additive to it.
 - No web UI (Phase 4)
 - No PostgreSQL (Phase 3)
 - No authentication (Phase 3)
@@ -1739,12 +2347,46 @@ issue exists, (b) a named owner commits to a 90-day shipping
 review, and (c) the extension repo has been created. Until then,
 roadmap noise.
 
-**Push-model `prior_attempts` variant.** Currently pull-only.
-The push model would auto-warn on `log_change` when the entity
-has prior rejected attempts. Deferred until pull-tool adoption
-signal shows agents actually act on what `prior_attempts` returns.
-If agents ignore the pull tool, the push tool is noise; if they
-act on it, the push tool is leverage.
+**Push-model `prior_attempts` variant.** ~~Deferred until pull-tool
+adoption signal.~~ **Resolved in stages, faster than the defer
+anticipated.** The gate half shipped as the v0.3.9.1 PreToolUse
+hook (blocks re-edits of reverted entities with the prior reasoning
+inlined); the delivery half — session-start injection and the
+pre-compact flush — was promoted into Phase 2.16 (v0.3.10) after
+two independent 2026 papers measured pull-only memory tools going
+effectively unused. The original defer reasoning ("if agents ignore
+the pull tool, the push tool is noise") turned out backwards: the
+literature's finding is that agents ignore pull tools *in general*,
+which makes the push surface the load-bearing one. Entry kept for
+the record of the reversal.
+
+**PR-review importer (`import --from-pr-reviews`).** From the
+v0.3.10 release-thread feedback (Nyx533): "team decisions live in
+review threads and commit messages the agent never sees." Commit
+messages are mined since v0.3.9.1; review threads are the unmined
+half, and the coverage argument is real. Parked rather than
+scheduled because the obvious build strains two core lines at
+once: it needs the forge API (auth, rate limits, a network touch
+in an importer — the core's zero-network posture allows a
+documented one-shot exception, but it's still the heaviest one
+yet), and it parses free-form review prose for "rejection
+language," which is the nondeterministic-label problem this
+product exists to refuse — a false "reverted" verdict seeded from
+a misread comment would gate the enforcement hook on innocent
+entities, the exact anti-Robust failure `gitimport.py`'s
+"precision over recall" line guards against. Promote to a phase
+when all three hold: (a) a fixture corpus of real review threads
+shows a *structured-signals-only* extractor (e.g. review state
+`CHANGES_REQUESTED` + hunk-anchored comments on a named entity
+whose lines a later push removed — states and anchors, not prose
+interpretation) reaching git-import-grade precision; (b) the
+network touch stays one-shot, opt-in, and confined to the
+importer, same posture as the semantic extra's model download;
+(c) imported records land on a `re-derivable-forge` provenance
+rung under the 2.18 trust tiers, advisory-only to enforcement —
+never hard-blocking. Until then the honest answer to the thread
+stands: the gap is real, and this entry is where it waits without
+compromising the store it would feed.
 
 **`selvedge-server-http` health endpoint + structured logs.**
 Add observability surface to the HTTP layer post-v0.4.1.

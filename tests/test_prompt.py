@@ -21,6 +21,7 @@ from pathlib import Path
 
 import pytest
 
+from selvedge import prompt
 from selvedge.prompt import (
     _BLOCK_RE,
     PROMPT_BLOCK,
@@ -77,6 +78,45 @@ def test_prompt_block_mentions_cli_equivalents():
     assert "selvedge log <entity> <change_type>" in PROMPT_BLOCK
     assert "selvedge stale" in PROMPT_BLOCK
     assert "--json" in PROMPT_BLOCK
+
+
+def test_prompt_block_tells_agents_to_log_rejections_and_reverts():
+    """The v0.3.11 adoption sentence — the prompt block is the load-bearing
+    surface (it reaches the agent every session), so reject/revert logging
+    must be instructed here, with the invalidating-condition capture."""
+    assert 'change_type="reject"' in PROMPT_BLOCK
+    assert 'change_type="revert"' in PROMPT_BLOCK
+    assert "stale_when" in PROMPT_BLOCK
+    assert "expires_when" in PROMPT_BLOCK
+    # The CLI change_type list stays in lockstep with the enum.
+    assert "revert, reject, supersede" in PROMPT_BLOCK
+
+
+def test_install_updates_a_pre_v0311_block_and_stays_idempotent(tmp_path: Path):
+    """The sentinel-bracketed --install path across the new PROMPT_BLOCK
+    content: a pre-v0.3.11 block (no reject sentence) updates in place,
+    and a re-run is a byte-stable no-op."""
+    target = tmp_path / "CLAUDE.md"
+    old_block = (
+        f"{SENTINEL_START}\n"
+        "## Selvedge — change tracking\n"
+        "Old instructions without the reject sentence.\n"
+        f"{SENTINEL_END}"
+    )
+    target.write_text(f"# Project\n\n{old_block}\n\nFooter.\n")
+
+    action, _ = install_to_file(target)
+    assert action == "updated"
+    updated = target.read_text()
+    assert 'change_type="reject"' in updated
+    assert "Old instructions without the reject sentence." not in updated
+    assert "Footer." in updated
+
+    # Idempotence across the new content.
+    action, backup = install_to_file(target)
+    assert action == "unchanged"
+    assert backup is None
+    assert target.read_text() == updated
 
 
 # ---------------------------------------------------------------------------
@@ -273,3 +313,46 @@ def test_install_preserves_trailing_newline_convention(
     # In all scenarios the file should end with exactly one newline
     # after the closing sentinel.
     assert final.endswith(SENTINEL_END + "\n")
+
+
+# ---------------------------------------------------------------------------
+# The managed block must not swallow surrounding user content
+#
+# `_BLOCK_RE` was an unanchored `START .*? END` with DOTALL, and the update
+# path replaced `existing[match.start():match.end()]`. A stray START anywhere
+# earlier in the file — a team documenting the convention in prose, or a merge
+# that dropped one END — made the match span from that stray marker all the way
+# to the real END, deleting everything in between. Silently: the wizard
+# reported "updated"/ok.
+# ---------------------------------------------------------------------------
+
+
+PRECIOUS = "Never run rm -rf. Deploy only from main."
+
+
+def test_unpaired_start_sentinel_does_not_delete_user_content(tmp_path):
+    path = tmp_path / "CLAUDE.md"
+    path.write_text(
+        f"# Team rules\n\n"
+        f"Our Selvedge block lives between {prompt.SENTINEL_START} and its end marker.\n\n"
+        f"## IMPORTANT USER CONTENT\n{PRECIOUS}\n"
+    )
+    prompt.install_to_file(path)   # run 1 — appends
+    prompt.install_to_file(path)   # run 2 — took the "update in place" path
+    after = path.read_text()
+    assert PRECIOUS in after, "run 2 deleted user content between the stray marker and the block"
+    assert "## IMPORTANT USER CONTENT" in after
+
+
+def test_second_block_is_not_left_stale(tmp_path):
+    """Two managed blocks must converge, not report 'unchanged' forever."""
+    path = tmp_path / "CLAUDE.md"
+    stale = f"{prompt.SENTINEL_START}\nOLD BLOCK v1 instructions\n{prompt.SENTINEL_END}"
+    # Two managed blocks: someone appended the prompt by hand, twice.
+    path.write_text(f"# Rules\n\n{stale}\n\n{PRECIOUS}\n\n{stale}\n")
+    prompt.install_to_file(path)
+    prompt.install_to_file(path)
+    after = path.read_text()
+    assert "OLD BLOCK v1 instructions" not in after, "stale duplicate block survived"
+    assert after.count(prompt.SENTINEL_START) == 1
+    assert PRECIOUS in after

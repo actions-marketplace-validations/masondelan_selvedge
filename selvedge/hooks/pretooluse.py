@@ -56,23 +56,18 @@ import re
 import shlex
 import sys
 import time
-from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING
 
-# SQL DDL extractors are reused so the hook derives the SAME dotted
-# table.column / table entities the migration importer stores from git
-# history — otherwise a raw `ALTER TABLE users ADD COLUMN sso_token` edit
-# (no literal dot) yields no entity and the hook can't gate the very
-# scenario it exists for: re-adding a reverted DB column.
-from ..importers import (
-    _SQL_ADD_COLUMN,
-    _SQL_CREATE_TABLE,
-    _SQL_DROP_COLUMN,
-    _SQL_DROP_TABLE,
-)
-from ..storage import SelvedgeStorage, _paths_related, canonicalize_entity_path
-from ..timeutil import normalize_timestamp
+# Nothing heavy at module scope. This module runs in a fresh process on EVERY
+# gated tool call, and in the ~99% case it decides "nothing to do here" in
+# well under a millisecond — so anything imported unconditionally is pure tax
+# on the common path. `..importers`, `..storage` and `..timeutil` are imported
+# inside the three functions that actually need them, all of which run only
+# after the `if not touched:` early return in `evaluate()`.
+if TYPE_CHECKING:  # pragma: no cover — type-checking only, never at runtime
+    from ..storage import SelvedgeStorage
 
 DISABLE_ENV = "SELVEDGE_HOOK_DISABLE"
 
@@ -104,6 +99,11 @@ _SESSION_FILE_MAX_AGE = timedelta(days=7)
 _MAX_ENTITY_CANDIDATES = 40
 _MAX_BLOCKED_REPORTED = 3
 
+# Cap on watched entities remembered per session for the PreCompact
+# reminder. The reminder is a prompt, not a report — a session that
+# touched 200 migrations does not need all 200 named back at it.
+_MAX_TOUCHED_TRACKED = 50
+
 # table.column-shaped tokens in diff text. Lowercase-only on purpose (DB
 # naming convention); the right-hand side excludes file extensions so
 # "auth.py" or "schema.sql" never becomes a phantom column entity.
@@ -116,13 +116,40 @@ _FILE_EXTENSIONS = frozenset({
 })
 
 
-@dataclass
 class Decision:
-    """The hook's verdict for one tool call, testable without a process."""
+    """The hook's verdict for one tool call, testable without a process.
 
-    action: str  # "allow" | "block"
-    reason: str = ""  # stderr text on block; short note on allow
-    blocked_entities: list[str] = field(default_factory=list)
+    Hand-written rather than a ``@dataclass`` on purpose: the decorator pulls
+    in ``dataclasses`` → ``inspect``, ~2 ms of import the hook would pay on
+    every gated tool call to save nine lines here.
+    """
+
+    __slots__ = ("action", "reason", "blocked_entities")
+
+    def __init__(
+        self,
+        action: str,  # "allow" | "block"
+        reason: str = "",  # stderr text on block; short note on allow
+        blocked_entities: list[str] | None = None,
+    ) -> None:
+        self.action = action
+        self.reason = reason
+        self.blocked_entities = blocked_entities if blocked_entities is not None else []
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Decision):
+            return NotImplemented
+        return (
+            self.action == other.action
+            and self.reason == other.reason
+            and self.blocked_entities == other.blocked_entities
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"Decision(action={self.action!r}, reason={self.reason!r}, "
+            f"blocked_entities={self.blocked_entities!r})"
+        )
 
     def to_dict(self) -> dict:
         """JSON shape printed by ``--dry-run``. Every field always present."""
@@ -225,6 +252,63 @@ def _resolve_db_path(cwd: Path) -> Path | None:
 # ---------------------------------------------------------------------------
 
 
+# Commands that write to a path given as an argument. Anything not listed is
+# assumed read-only, which is the safe default here: a miss allows the edit,
+# and this module accepts misses (see the precision-over-recall note above).
+# A false BLOCK is the failure mode this list exists to prevent.
+_WRITE_COMMANDS = frozenset({
+    "tee", "cp", "mv", "rm", "install", "truncate", "dd", "patch", "touch",
+    "ln", "mkdir", "chmod", "chown", "alembic", "psql", "sqlite3", "mysql",
+})
+
+# `git <subcommand>` that can modify the working tree.
+_GIT_WRITE_SUBCOMMANDS = frozenset({
+    "checkout", "restore", "apply", "rm", "mv", "clean", "reset", "stash",
+    "switch", "revert", "cherry-pick", "merge", "rebase", "pull",
+})
+
+# Shell operators that separate one command from the next.
+_SEGMENT_SEPARATORS = frozenset({";", "&&", "||", "|", "&"})
+
+
+def _has_write_intent(tokens: list[str]) -> bool:
+    """Whether a tokenized Bash command plausibly writes to a file.
+
+    Redirection anywhere counts. Otherwise each pipeline segment is judged by
+    its executable: a known writer, `sed -i`, or a mutating `git` subcommand.
+    A `selvedge` invocation never counts — it is the tool the block message
+    tells the agent to run, and gating it makes the remediation unreachable.
+    """
+    if any(t in (">", ">>") for t in tokens):
+        return True
+
+    segment: list[str] = []
+    for token in [*tokens, ";"]:
+        if token in _SEGMENT_SEPARATORS:
+            if segment:
+                # Skip leading VAR=value assignments to find the executable.
+                argv = list(segment)
+                while argv and "=" in argv[0] and not argv[0].startswith("-"):
+                    argv.pop(0)
+                if argv:
+                    exe = PurePosixPath(argv[0]).name
+                    if exe in _WRITE_COMMANDS:
+                        return True
+                    if exe == "sed" and any(a.startswith("-i") for a in argv[1:]):
+                        return True
+                    if exe == "git":
+                        for arg in argv[1:]:
+                            if arg.startswith("-"):
+                                continue
+                            if arg in _GIT_WRITE_SUBCOMMANDS:
+                                return True
+                            break
+            segment = []
+        else:
+            segment.append(token)
+    return False
+
+
 def _candidate_paths(tool_name: str, tool_input: dict) -> list[str]:
     """File paths this tool call touches, best-effort."""
     if tool_name in _EDIT_TOOLS:
@@ -238,6 +322,14 @@ def _candidate_paths(tool_name: str, tool_input: dict) -> list[str]:
             tokens = shlex.split(command)
         except ValueError:
             tokens = command.split()
+        # A Bash call only counts as touching a path if it plausibly WRITES
+        # to one. Without this, `cat`/`git diff`/`pytest`/`ruff check` on a
+        # watched file all blocked — false positives, which this design
+        # forbids — and so did `selvedge prior-attempts '<path>'`, the very
+        # command the block message prints as the way out. That was a
+        # livelock with no CLI-only escape.
+        if not _has_write_intent(tokens):
+            return []
         # Path-shaped tokens only; option flags and bare words are noise.
         return [t for t in tokens if "/" in t or "." in t][:200]
     return []
@@ -278,6 +370,17 @@ def _entity_tokens(text: str) -> list[str]:
     # SQL DDL first — highest precision, and the case the importer records
     # from git history (ADD/DROP COLUMN → table.column; CREATE/DROP TABLE →
     # table). Matching the importer's parsers keeps hook and store in step.
+    #
+    # Imported here rather than at module scope: this runs only after a
+    # watched path has actually been touched, so the unwatched-edit path
+    # never pays for `..importers`.
+    from ..importers import (
+        _SQL_ADD_COLUMN,
+        _SQL_CREATE_TABLE,
+        _SQL_DROP_COLUMN,
+        _SQL_DROP_TABLE,
+    )
+
     for m in _SQL_ADD_COLUMN.finditer(text):
         _add(f"{m.group(1)}.{m.group(2)}")
     for m in _SQL_DROP_COLUMN.finditer(text):
@@ -317,14 +420,35 @@ def _project_root(db_path: Path, cwd: Path) -> Path:
 
 
 def _relative_to(path_str: str, root: Path) -> str:
-    """Best-effort ``root``-relative form of ``path_str`` for glob matching."""
+    """Best-effort ``root``-relative form of ``path_str`` for glob matching.
+
+    Returns ``""`` — which matches no watch glob — when the path resolves
+    outside ``root``. A path in another checkout is not this project's entity,
+    and letting it through meant an edit elsewhere could be gated against this
+    project's history.
+
+    Note this deliberately does not use ``lstrip("./")``: ``str.lstrip`` strips
+    any leading run of the given *characters*, not a prefix, so ``../x`` became
+    ``x`` and ``.hidden/schema.sql`` became ``hidden/schema.sql`` — a different
+    entity from the one ``canonicalize_entity_path`` stores, which made
+    enforcement silently inert for dotfile paths.
+    """
     try:
         p = Path(path_str)
         if p.is_absolute():
-            return str(p.resolve().relative_to(root.resolve()))
+            resolved = p.resolve()
+            root_resolved = root.resolve()
+            if resolved == root_resolved or root_resolved in resolved.parents:
+                return str(resolved.relative_to(root_resolved))
+            return ""
     except (ValueError, OSError):
-        pass
-    return path_str.lstrip("./")
+        return ""
+
+    # Relative path: normalize, then reject anything that escapes the root.
+    normalized = os.path.normpath(path_str)
+    if normalized == ".." or normalized.startswith(f"..{os.sep}"):
+        return ""
+    return "" if normalized == "." else normalized
 
 
 # ---------------------------------------------------------------------------
@@ -357,19 +481,83 @@ def _session_window_start(state_dir: Path, session_id: str, now: datetime) -> da
 
     window_start = now - _SESSION_BACK_SLACK
     try:
-        session_file.write_text(
-            json.dumps({"session_id": session_id, "window_start": window_start.isoformat()}),
-            encoding="utf-8",
+        # Merge rather than overwrite: `record_touched_entities` writes
+        # `touched_entities` into this same file earlier in the same
+        # invocation, and a blind write here would erase it — leaving the
+        # PreCompact reminder with nothing to point at.
+        existing: dict = {}
+        if session_file.is_file():
+            try:
+                loaded = json.loads(session_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    existing = loaded
+            except (OSError, ValueError):
+                existing = {}
+        existing.update(
+            {"session_id": session_id, "window_start": window_start.isoformat()}
         )
+        session_file.write_text(json.dumps(existing), encoding="utf-8")
     except OSError:
         pass  # state is an optimization; failing to persist must not block
     return window_start
+
+
+def record_touched_entities(
+    state_dir: Path, session_id: str, entities: list[str]
+) -> None:
+    """Remember which watched entities this session touched.
+
+    Read back by the PreCompact hook, which needs to name entities that were
+    edited but never logged. Written only on the watched path — past the
+    "no watched path touched" early return — so an ordinary source edit still
+    costs nothing.
+
+    Best-effort: this is a convenience for a later advisory reminder, so a
+    failed write must never affect the gate's verdict.
+    """
+    if not entities:
+        return
+    path = state_dir / f"{session_id}.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        if not isinstance(data, dict):
+            data = {}
+        known = data.get("touched_entities")
+        merged = list(known) if isinstance(known, list) else []
+        for entity in entities:
+            if entity not in merged:
+                merged.append(entity)
+        data["touched_entities"] = merged[:_MAX_TOUCHED_TRACKED]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data), encoding="utf-8")
+    except (OSError, ValueError, TypeError):
+        return
+
+
+def read_touched_entities(state_dir: Path, session_id: str) -> list[str]:
+    """Watched entities recorded for this session, oldest first."""
+    path = state_dir / f"{session_id}.json"
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    touched = data.get("touched_entities") if isinstance(data, dict) else None
+    if not isinstance(touched, list):
+        return []
+    return [t for t in touched if isinstance(t, str) and t]
 
 
 def _queried_this_session(
     storage: SelvedgeStorage, entities: list[str], window_start: datetime
 ) -> bool:
     """True if prior_attempts was queried for any related entity in-window."""
+    # Reached only on the block path, where a reverted decision was already
+    # found — so the import cost lands on the rare call, not the common one.
+    from ..storage import _paths_related, canonicalize_entity_path
+    from ..timeutil import normalize_timestamp
+
     since = normalize_timestamp(window_start.astimezone(timezone.utc).isoformat())
     queried = storage.get_tool_query_paths("prior_attempts", since=since)
     return any(
@@ -466,6 +654,18 @@ def evaluate(payload: dict, *, now: datetime | None = None) -> Decision:
     entities = [_relative_to(p, root) for p in touched]
     entities += [t for t in _entity_tokens(_diff_text(tool_name, tool_input))]
     entities = entities[:_MAX_ENTITY_CANDIDATES]
+
+    # Past the early return, so this is a watched edit that genuinely needs
+    # the store. `..storage` is the single most expensive import in the tree.
+    from ..storage import SelvedgeStorage
+
+    # Remember what this session touched, for the PreCompact reminder. Only
+    # reached on the watched path, so the common case is unaffected.
+    record_touched_entities(
+        db_path.parent / "hook_sessions",
+        _sanitize_session_id(payload.get("session_id")),
+        entities,
+    )
 
     storage = SelvedgeStorage(db_path)
     blocked: list[dict] = []

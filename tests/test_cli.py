@@ -1,6 +1,8 @@
 """Tests for the Selvedge CLI."""
 
 
+import json
+
 import pytest
 from click.testing import CliRunner
 
@@ -775,6 +777,24 @@ def test_prior_attempts_cli_all_widens_recall(runner):
     assert data[0]["outcome"] == "active"
 
 
+def test_prior_attempts_cli_renders_standalone_rejection_as_rejected_not_tried(runner):
+    """A standalone reject's whole definition is "decided against WITHOUT
+    writing the change" — its reasoning must not print under 'tried:'."""
+    seed(
+        entity="users.card_pan", change_type="reject",
+        reasoning="Rejected storing raw PANs; chose tokenization — PCI scope.",
+    )
+
+    result = runner.invoke(cli, ["prior-attempts", "users.card_pan"])
+    assert result.exit_code == 0
+    assert "rejected" in result.output
+    assert "(exact)" in result.output
+    assert "rejected:" in result.output
+    assert "Rejected storing raw PANs" in result.output
+    # The exact misreading the reject type exists to prevent.
+    assert "tried:" not in result.output
+
+
 # ---------------------------------------------------------------------------
 # stale (dated decisions due for a revisit — v0.3.8)
 # ---------------------------------------------------------------------------
@@ -822,7 +842,7 @@ def test_stale_cli_json_shape(runner):
     assert row["active_use_signals"] == ["queried"]
     # Due date resolves from the seeded 2020-06-01 absolute revisit date,
     # and the overdue count is the real elapsed days (well over 2000 by now).
-    assert row["revisit_due"] == "2020-06-01T00:00:00Z"
+    assert row["revisit_due"] == "2020-06-01T00:00:00.000000Z"
     assert row["days_overdue"] > 2000
     assert row["stale_reason"]
 
@@ -921,3 +941,183 @@ def test_log_architectural_change_nudges_revisit_after(runner):
     ])
     assert result.exit_code == 0
     assert "revisit_after" in result.output
+
+
+def test_blame_miss_under_json_emits_json(runner, tmp_path, monkeypatch):
+    """`blame --json` on a miss must still put parseable JSON on stdout."""
+    db = tmp_path / "b.db"
+    monkeypatch.setenv("SELVEDGE_DB", str(db))
+    SelvedgeStorage(db)
+    result = runner.invoke(cli, ["blame", "zzz.nope", "--json"])
+    assert result.exit_code == 1
+    payload = json.loads(result.output)
+    assert "zzz.nope" in payload["error"]
+
+
+def test_cli_log_counts_toward_log_change_coverage(runner, tmp_path, monkeypatch):
+    """A CLI write must count in the same coverage ratio CLI reads feed."""
+    db = tmp_path / "s.db"
+    monkeypatch.setenv("SELVEDGE_DB", str(db))
+    SelvedgeStorage(db)
+    runner.invoke(cli, ["log", "users.email", "add", "-r", "Added for SMS 2FA codes"])
+    runner.invoke(cli, ["blame", "users.email"])
+    stats = SelvedgeStorage(db).get_tool_stats()
+    assert stats["log_change_calls"] == 1
+    assert stats["log_change_ratio"] > 0
+
+
+def test_status_json_is_parseable_and_never_null(runner, tmp_path, monkeypatch):
+    """`status` is a read command, so it gets --json like every other one."""
+    db = tmp_path / "st.db"
+    monkeypatch.setenv("SELVEDGE_DB", str(db))
+    storage = SelvedgeStorage(db)
+    storage.log_event(ChangeEvent(entity_path="users.email", change_type="add"))
+
+    result = runner.invoke(cli, ["status", "--json"])
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert payload["total_events"] == 1
+    for key in ("db_path", "total_events", "missing_git_commit",
+                "last_hook_failure", "recent", "diagnosis"):
+        assert key in payload, f"missing key {key}"
+        assert payload[key] is not None, f"{key} is null"
+
+
+def test_status_json_on_empty_store_carries_the_diagnosis(runner, tmp_path, monkeypatch):
+    db = tmp_path / "empty.db"
+    monkeypatch.setenv("SELVEDGE_DB", str(db))
+    SelvedgeStorage(db)
+    result = runner.invoke(cli, ["status", "--json"])
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert payload["recent"] == []
+    assert isinstance(payload["diagnosis"], list)
+
+
+# ---------------------------------------------------------------------------
+# log — decision fields on the rename / supersede branches
+#
+# The CLI rename path had no coverage at all, which is how it drifted the same
+# way the MCP tool did: `✓ Renamed` printed, fields silently dropped.
+# ---------------------------------------------------------------------------
+
+
+def test_log_rename_keeps_the_decision_fields(runner):
+    result = runner.invoke(cli, [
+        "log", "src/new.py::f", "rename",
+        "--rename-from", "src/old.py::f",
+        "--revisit-after", "90d",
+        "--constraint", "must stay one module",
+        "--stale-when", "package layout changed",
+    ])
+    assert result.exit_code == 0
+
+    blamed = runner.invoke(cli, ["blame", "src/new.py::f", "--json"])
+    payload = json.loads(blamed.output)
+    assert payload["revisit_after"] == "90d"
+    assert payload["constraint"] == "must stay one module"
+    assert payload["stale_when"] == "package layout changed"
+
+
+def test_log_supersede_keeps_diff_and_revisit_after(runner):
+    seed(entity="pay.token", change_type="add")
+    seed(entity="pay.token", change_type="remove")
+
+    result = runner.invoke(cli, [
+        "log", "pay.token", "supersede",
+        "--diff", "ALTER TABLE pay ADD COLUMN token TEXT;",
+        "--revisit-after", "180d",
+        "-r", "Provider vaults cards now.",
+    ])
+    assert result.exit_code == 0
+
+    blamed = runner.invoke(cli, ["blame", "pay.token", "--json"])
+    payload = json.loads(blamed.output)
+    assert payload["change_type"] == "supersede"
+    assert payload["diff"] == "ALTER TABLE pay ADD COLUMN token TEXT;"
+    assert payload["revisit_after"] == "180d"
+
+
+# ---------------------------------------------------------------------------
+# supersede — guided command gets --diff / --revisit-after parity with the
+# log command's supersede branch (#31)
+# ---------------------------------------------------------------------------
+
+
+def test_supersede_keeps_diff_and_revisit_after(runner):
+    seed(entity="pay.token", change_type="add")
+    seed(entity="pay.token", change_type="remove")
+
+    result = runner.invoke(cli, [
+        "supersede", "pay.token",
+        "--diff", "ALTER TABLE pay ADD COLUMN token TEXT;",
+        "--revisit-after", "180d",
+        "-r", "Provider vaults cards now.",
+    ])
+    assert result.exit_code == 0
+
+    blamed = runner.invoke(cli, ["blame", "pay.token", "--json"])
+    payload = json.loads(blamed.output)
+    assert payload["change_type"] == "supersede"
+    assert payload["diff"] == "ALTER TABLE pay ADD COLUMN token TEXT;"
+    assert payload["revisit_after"] == "180d"
+
+
+def test_supersede_short_diff_flag_and_json_output(runner):
+    seed(entity="pay.token", change_type="remove")
+
+    result = runner.invoke(cli, [
+        "supersede", "pay.token",
+        "-d", "re-apply: token column",
+        "--revisit-after", "2027-01-01",
+        "-r", "Provider vaults cards now.",
+        "--json",
+    ])
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert payload["change_type"] == "supersede"
+    assert payload["diff"] == "re-apply: token column"
+    # Absolute dates canonicalize to UTC, same normalization as `selvedge log`.
+    assert payload["revisit_after"].startswith("2027-01-01")
+
+
+def test_supersede_rejects_malformed_revisit_after(runner):
+    seed(entity="pay.token", change_type="remove")
+
+    result = runner.invoke(cli, [
+        "supersede", "pay.token",
+        "-r", "Provider vaults cards now.",
+        "--revisit-after", "not-a-date",
+    ])
+    assert result.exit_code == 2
+    assert "revisit_after" in result.output
+
+
+def test_supersede_keeps_expires_when(runner):
+    """#31 parity: the guided flow records the machine-checkable half of the
+    invalidation condition, same as `selvedge log X supersede --expires-when`."""
+    seed(entity="pay.token", change_type="remove")
+
+    result = runner.invoke(cli, [
+        "supersede", "pay.token",
+        "-r", "Provider vaults cards now.",
+        "--expires-when", "date:2027-01-01",
+        "--json",
+    ])
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert payload["change_type"] == "supersede"
+    # Validated + canonicalized by the same closed grammar as `selvedge log`.
+    assert payload["expires_when"].startswith("date:2027-01-01")
+
+
+def test_supersede_rejects_expires_when_outside_the_grammar(runner):
+    seed(entity="pay.token", change_type="remove")
+
+    result = runner.invoke(cli, [
+        "supersede", "pay.token",
+        "-r", "Provider vaults cards now.",
+        "--expires-when", "when django is new enough",
+    ])
+    assert result.exit_code == 2
+    assert "expires_when" in result.output

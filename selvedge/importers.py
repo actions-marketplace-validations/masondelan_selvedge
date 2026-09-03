@@ -103,47 +103,55 @@ def _pick_parser(f: Path, fmt: str) -> Callable[..., list[ChangeEvent]]:
 
 # Patterns match the most common DDL forms found in raw SQL migration files.
 # Case-insensitive, whitespace-tolerant.
+#
+# Table references may be schema-qualified (`public.users`, the default
+# spelling in Postgres dumps) or three-part (`mydb.dbo.users`). The optional
+# qualifier is consumed and only the LAST segment is captured, so the entity
+# is the table — matching the Alembic parser, which already ignores `schema=`.
+# Without this, `CREATE TABLE public.users (...)` recorded an entity named
+# "public" and lost every column event, and `ALTER TABLE public.users ADD
+# COLUMN` matched nothing at all and was dropped silently.
 
 _SQL_CREATE_TABLE = re.compile(
-    r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`'\"]?(\w+)[`'\"]?",
+    r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`'\"]?(?:\w+[`'\"]?\s*\.\s*[`'\"]?)*(\w+)[`'\"]?",
     re.IGNORECASE,
 )
 _SQL_DROP_TABLE = re.compile(
-    r"DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?[`'\"]?(\w+)[`'\"]?",
+    r"DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?[`'\"]?(?:\w+[`'\"]?\s*\.\s*[`'\"]?)*(\w+)[`'\"]?",
     re.IGNORECASE,
 )
 _SQL_ADD_COLUMN = re.compile(
-    r"ALTER\s+TABLE\s+[`'\"]?(\w+)[`'\"]?\s+ADD\s+(?:COLUMN\s+)?[`'\"]?(\w+)[`'\"]?\s+([^,;]+)",
+    r"ALTER\s+TABLE\s+[`'\"]?(?:\w+[`'\"]?\s*\.\s*[`'\"]?)*(\w+)[`'\"]?\s+ADD\s+(?:COLUMN\s+)?[`'\"]?(\w+)[`'\"]?\s+([^,;]+)",
     re.IGNORECASE,
 )
 _SQL_DROP_COLUMN = re.compile(
-    r"ALTER\s+TABLE\s+[`'\"]?(\w+)[`'\"]?\s+DROP\s+(?:COLUMN\s+)?[`'\"]?(\w+)[`'\"]?",
+    r"ALTER\s+TABLE\s+[`'\"]?(?:\w+[`'\"]?\s*\.\s*[`'\"]?)*(\w+)[`'\"]?\s+DROP\s+(?:COLUMN\s+)?[`'\"]?(\w+)[`'\"]?",
     re.IGNORECASE,
 )
 _SQL_RENAME_COLUMN = re.compile(
-    r"ALTER\s+TABLE\s+[`'\"]?(\w+)[`'\"]?\s+RENAME\s+(?:COLUMN\s+)?[`'\"]?(\w+)[`'\"]?"
+    r"ALTER\s+TABLE\s+[`'\"]?(?:\w+[`'\"]?\s*\.\s*[`'\"]?)*(\w+)[`'\"]?\s+RENAME\s+(?:COLUMN\s+)?[`'\"]?(\w+)[`'\"]?"
     r"\s+TO\s+[`'\"]?(\w+)[`'\"]?",
     re.IGNORECASE,
 )
 _SQL_ALTER_COLUMN = re.compile(
-    r"ALTER\s+TABLE\s+[`'\"]?(\w+)[`'\"]?\s+(?:ALTER|MODIFY)\s+(?:COLUMN\s+)?[`'\"]?(\w+)[`'\"]?",
+    r"ALTER\s+TABLE\s+[`'\"]?(?:\w+[`'\"]?\s*\.\s*[`'\"]?)*(\w+)[`'\"]?\s+(?:ALTER|MODIFY)\s+(?:COLUMN\s+)?[`'\"]?(\w+)[`'\"]?",
     re.IGNORECASE,
 )
 _SQL_CREATE_INDEX = re.compile(
-    r"CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?\w+\s+ON\s+[`'\"]?(\w+)[`'\"]?",
+    r"CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?[`'\"]?(\w+)[`'\"]?\s+ON\s+[`'\"]?(?:\w+[`'\"]?\s*\.\s*[`'\"]?)*(\w+)[`'\"]?",
     re.IGNORECASE,
 )
 _SQL_DROP_INDEX = re.compile(
-    r"DROP\s+INDEX\s+(?:IF\s+EXISTS\s+)?[`'\"]?(\w+)[`'\"]?",
+    r"DROP\s+INDEX\s+(?:IF\s+EXISTS\s+)?[`'\"]?(?:\w+[`'\"]?\s*\.\s*[`'\"]?)*(\w+)[`'\"]?",
     re.IGNORECASE,
 )
 _SQL_RENAME_TABLE = re.compile(
-    r"ALTER\s+TABLE\s+[`'\"]?(\w+)[`'\"]?\s+RENAME\s+(?:TO\s+)?[`'\"]?(\w+)[`'\"]?",
+    r"ALTER\s+TABLE\s+[`'\"]?(?:\w+[`'\"]?\s*\.\s*[`'\"]?)*(\w+)[`'\"]?\s+RENAME\s+(?:TO\s+)?[`'\"]?(?:\w+[`'\"]?\s*\.\s*[`'\"]?)*(\w+)[`'\"]?",
     re.IGNORECASE,
 )
 
 _SQL_CREATE_TABLE_HEAD = re.compile(
-    r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`'\"]?(\w+)[`'\"]?\s*\(",
+    r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`'\"]?(?:\w+[`'\"]?\s*\.\s*[`'\"]?)*(\w+)[`'\"]?\s*\(",
     re.IGNORECASE,
 )
 
@@ -238,6 +246,60 @@ def parse_sql_file(path: Path, project: str = "") -> list[ChangeEvent]:
     return _parse_sql_text(text, source=f"imported from {path.name}", project=project)
 
 
+def _mask_sql_noise(sql: str) -> str:
+    """
+    Blank out comments and string literals, preserving offsets and newlines.
+
+    The statement splitter below walks semicolons, and the DDL patterns match
+    raw text — so without this a ``;`` inside a comment or a quoted string
+    ends a statement, and commented-out DDL parses as real. That is not a
+    cosmetic parser nit: a phantom ``remove`` event makes an entity read as
+    ``reverted``, which is the signal the PreToolUse hook blocks edits on.
+
+    Masked characters become spaces (newlines are kept) so every surviving
+    character stays at its original offset and the statement text the caller
+    slices out is unchanged apart from the removed noise.
+
+    Only single quotes are treated as string delimiters. Double quotes and
+    backticks are *identifier* quoting in SQL (``ALTER TABLE "users"``), which
+    the DDL patterns match on, so they are left intact.
+    """
+    out = list(sql)
+    i, n = 0, len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "-" and sql.startswith("--", i):
+            j = sql.find("\n", i)
+            j = n if j == -1 else j
+            for k in range(i, j):
+                out[k] = " "
+            i = j
+        elif ch == "/" and sql.startswith("/*", i):
+            j = sql.find("*/", i + 2)
+            j = n if j == -1 else j + 2
+            for k in range(i, j):
+                if out[k] != "\n":
+                    out[k] = " "
+            i = j
+        elif ch == "'":
+            j = i + 1
+            while j < n:
+                if sql[j] == "'":
+                    if j + 1 < n and sql[j + 1] == "'":  # '' escape
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            for k in range(i, min(j, n)):
+                if out[k] != "\n":
+                    out[k] = " "
+            i = j
+        else:
+            i += 1
+    return "".join(out)
+
+
 def _parse_sql_text(sql: str, source: str = "", project: str = "") -> list[ChangeEvent]:
     """
     Parse raw SQL text and return ChangeEvents.
@@ -247,8 +309,10 @@ def _parse_sql_text(sql: str, source: str = "", project: str = "") -> list[Chang
     """
     events: list[ChangeEvent] = []
 
-    # Walk statement by statement (split on semicolons)
-    for raw_stmt in sql.split(";"):
+    # Walk statement by statement (split on semicolons). Comments and string
+    # literals are blanked first so a ``;`` inside either can't split a
+    # statement and commented-out DDL is never parsed as real.
+    for raw_stmt in _mask_sql_noise(sql).split(";"):
         stmt = raw_stmt.strip()
         if not stmt:
             continue
@@ -404,13 +468,19 @@ def _parse_sql_text(sql: str, source: str = "", project: str = "") -> list[Chang
         # CREATE INDEX
         m = _SQL_CREATE_INDEX.search(stmt)
         if m:
-            table = m.group(1)
+            index_name, table = m.group(1), m.group(2)
+            # Recorded on the INDEX, not the table. DROP INDEX only ever names
+            # the index, so recording the add against the table meant the pair
+            # lived on two different entities and could never close an
+            # attempt — `prior_attempts` reported a dropped index as still
+            # active. The table is folded into the reasoning so it stays
+            # discoverable. This also matches the Alembic parser.
             events.append(ChangeEvent(
-                entity_path=table,
+                entity_path=index_name,
                 entity_type="index",
                 change_type="index_add",
                 diff=diff_line,
-                reasoning=source,
+                reasoning=f"on {table} ({source})" if source else f"on {table}",
                 project=project,
             ))
             continue

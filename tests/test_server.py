@@ -271,6 +271,49 @@ def test_log_change_event_still_logged_even_with_warning():
 
 
 # ---------------------------------------------------------------------------
+# log_change — reject/revert adoption nudges (v0.3.11). Both warn-only rules
+# ride the MCP write path: name the chosen alternative on a reject, and
+# capture the invalidating condition on any reject/revert.
+# ---------------------------------------------------------------------------
+
+
+def test_log_change_reject_without_alternative_or_condition_nudges_twice():
+    result = log_change(
+        entity_path="users.card_pan",
+        change_type="reject",
+        reasoning="Rejected storing raw card PANs on the user row.",
+    )
+    assert result["status"] == "logged"  # warn, never reject
+    assert any("chosen" in w for w in result["warnings"])
+    assert any("stale_when" in w and "expires_when" in w for w in result["warnings"])
+
+
+def test_log_change_revert_without_condition_gets_the_capture_nudge():
+    result = log_change(
+        entity_path="api/v1/beta",
+        change_type="revert",
+        reasoning="Rolled back the beta route — it leaked internal ids.",
+    )
+    assert result["status"] == "logged"
+    assert any("stale_when" in w for w in result["warnings"])
+    # The alternative rule is reject-specific.
+    assert not any("chosen" in w for w in result["warnings"])
+
+
+def test_log_change_well_formed_reject_is_warning_free():
+    result = log_change(
+        entity_path="users.card_pan",
+        change_type="reject",
+        entity_type="column",
+        reasoning="Rejected raw PANs — went with provider tokens instead; "
+        "PANs in our DB put us in PCI scope.",
+        stale_when="payment provider changed",
+    )
+    assert result["status"] == "logged"
+    assert result["warnings"] == []
+
+
+# ---------------------------------------------------------------------------
 # log_change — rename_from dual-event extension (v0.3.7)
 # ---------------------------------------------------------------------------
 
@@ -474,3 +517,106 @@ def test_stale_decisions_filters_by_project_and_agent():
     assert {r["entity_path"] for r in stale_decisions(project="web")} == {"orders"}
     assert {r["entity_path"] for r in stale_decisions(agent="claude-code")} == {"users"}
     assert {r["entity_path"] for r in stale_decisions(entity_path="orders")} == {"orders"}
+
+
+def test_search_does_not_match_on_change_type(tmp_path, monkeypatch):
+    from selvedge.models import ChangeEvent
+    from selvedge.storage import SelvedgeStorage
+
+    """`search` covers the four columns it documents, not change_type.
+
+    The SQL also matched `change_type`, which no docstring or schema
+    mentioned, so searching for a word that happens to be a change type
+    returned every event of that type. An agent searching "revert" to find
+    discussion of a rollback got every revert-typed event in the store
+    instead, with nothing in the docs explaining why.
+    """
+    monkeypatch.setenv("SELVEDGE_DB", str(tmp_path / "s.db"))
+    storage = SelvedgeStorage(tmp_path / "s.db")
+    for i in range(3):
+        storage.log_event(ChangeEvent(
+            entity_path=f"users.col{i}", change_type="add",
+            reasoning="unrelated billing work",
+        ))
+    assert storage.search("add") == []
+    # The documented columns still match.
+    assert len(storage.search("billing")) == 3
+    assert len(storage.search("users.col1")) == 1
+
+
+def test_log_change_rename_keeps_the_decision_fields():
+    """Regression: these were validated and then dropped on the rename branch.
+
+    The call returned `{"status": "logged", "warnings": []}` — no signal at
+    all — while the decision it was recording never reached the store, so it
+    could never surface in `stale_decisions`.
+    """
+    result = log_change(
+        entity_path="src/new.py::f",
+        change_type="rename",
+        rename_from="src/old.py::f",
+        revisit_after="90d",
+        constraint="must stay one module",
+        stale_when="package layout changed",
+    )
+    assert result["status"] == "logged"
+
+    survivor = blame("src/new.py::f")
+    assert survivor["revisit_after"] == "90d"
+    assert survivor["constraint"] == "must stay one module"
+    assert survivor["stale_when"] == "package layout changed"
+
+
+def test_log_change_supersede_keeps_diff_and_revisit_after():
+    """On supersede the migration text was simply lost."""
+    log_change(entity_path="pay.token", change_type="add")
+    log_change(entity_path="pay.token", change_type="remove", reasoning="PCI scope")
+
+    result = log_change(
+        entity_path="pay.token",
+        change_type="supersede",
+        diff="ALTER TABLE pay ADD COLUMN token TEXT;",
+        reasoning="Provider vaults cards now, so the PCI constraint is gone.",
+        revisit_after="180d",
+    )
+    assert result["status"] == "logged"
+
+    latest = blame("pay.token")
+    assert latest["change_type"] == "supersede"
+    assert latest["diff"] == "ALTER TABLE pay ADD COLUMN token TEXT;"
+    assert latest["revisit_after"] == "180d"
+
+
+def test_search_respects_its_limit():
+    """The tool's `limit` argument was decorative — nothing asserted it.
+
+    Hardcoding the query's bound leaves every search returning up to 1000
+    rows regardless of what the caller asked for, which on a large store is
+    both a latency and a context-window problem.
+    """
+    for i in range(10):
+        log_change(entity_path=f"users.col{i}", change_type="add",
+                   reasoning="shared searchable reasoning token zzmarker")
+
+    assert len(search("zzmarker", limit=3)) == 3
+    assert len(search("zzmarker", limit=1)) == 1
+    assert len(search("zzmarker")) == 10
+
+
+def test_prior_attempts_respects_its_limit():
+    """Same shape, on the wedge tool — its output cap was unenforced."""
+    for i in range(8):
+        log_change(entity_path=f"users.col{i}", change_type="add",
+                   reasoning="tried the zzapproach variant")
+        log_change(entity_path=f"users.col{i}", change_type="remove",
+                   reasoning="reverted the zzapproach variant")
+
+    assert len(prior_attempts(description="zzapproach", limit=3)) == 3
+    assert len(prior_attempts(description="zzapproach", limit=1)) == 1
+
+
+def test_history_respects_its_limit():
+    for i in range(60):
+        log_change(entity_path=f"t.c{i}", change_type="add")
+    assert len(history()) == 50
+    assert len(history(limit=5)) == 5

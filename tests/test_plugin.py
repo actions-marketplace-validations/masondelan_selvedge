@@ -26,7 +26,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -402,3 +404,275 @@ def test_marketplace_lists_plugin_at_repo_root():
     plugin = json.loads((_REPO_ROOT / ".claude-plugin" / "plugin.json").read_text())
     entry = next(p for p in mp["plugins"] if p["name"] == plugin["name"])
     assert entry["source"] == "./"
+
+
+# ---------------------------------------------------------------------------
+# Packaging surfaces that had no test (review issue #25)
+# ---------------------------------------------------------------------------
+
+
+def test_server_version_flag_exits_without_serving():
+    """`selvedge-server --version` must print and exit, not start serving.
+
+    Checking that a pinned install resolved is the natural reason to run this,
+    and it used to silently start the MCP server — which reads as a hang.
+    """
+    result = subprocess.run(
+        [sys.executable, "-c",
+         "import sys; sys.argv=['selvedge-server','--version'];"
+         " from selvedge.server import main; main()"],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0
+    # stdout is the MCP frame channel and must stay empty.
+    assert result.stdout == ""
+    assert _VERSION in result.stderr
+
+
+def test_server_rejects_unknown_arguments():
+    result = subprocess.run(
+        [sys.executable, "-c",
+         "import sys; sys.argv=['selvedge-server','--nope'];"
+         " from selvedge.server import main; main()"],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 2
+    assert result.stdout == ""
+
+
+def test_npm_readme_documents_pypi_version_field():
+    """The npmjs.com landing page must describe the field the shim reads."""
+    readme = (_REPO_ROOT / "npm" / "README.md").read_text()
+    assert "pypiVersion" in readme
+    assert "pinned to this npm package's own version" not in readme
+
+
+def test_mcpbignore_does_not_exclude_the_manifest_icon():
+    """manifest.json references docs/icon.png, so docs/ can't be blanket-excluded."""
+    import json as _json
+
+    manifest = _json.loads((_REPO_ROOT / "manifest.json").read_text())
+    icon = manifest.get("icon", "")
+    assert icon, "manifest declares no icon"
+    ignore = (_REPO_ROOT / ".mcpbignore").read_text().splitlines()
+    assert f"!{icon}" in ignore, f"{icon} is referenced by manifest.json but not un-ignored"
+    assert "docs/" not in ignore, "blanket docs/ exclusion would drop the icon"
+
+
+# ---------------------------------------------------------------------------
+# npm shim behavior (review issue #28)
+#
+# `bin/selvedge-resolve` gets seven tests for exactly these code paths; the JS
+# shim had none, so its documented "never writes to stdout" invariant — which
+# is what keeps MCP stdio framing intact for every `npx selvedge-mcp` user —
+# was unenforced.
+# ---------------------------------------------------------------------------
+
+
+_NODE = shutil.which("node")
+_SHIM = _REPO_ROOT / "npm" / "bin" / "selvedge-mcp.js"
+needs_node = pytest.mark.skipif(_NODE is None, reason="node not available")
+
+
+def _run_shim(env_extra: dict, path_dir: Path | None = None):
+    env = {"PATH": str(path_dir) if path_dir else "", "HOME": str(_REPO_ROOT)}
+    env.update(env_extra)
+    return subprocess.run(
+        [_NODE, str(_SHIM)], capture_output=True, text=True, timeout=30, env=env
+    )
+
+
+@needs_node
+def test_shim_rejects_a_version_with_shell_metacharacters(tmp_path):
+    """An env-controlled spec reaches a cmd.exe command line on Windows."""
+    result = _run_shim({"SELVEDGE_VERSION": "0.3.9.2 & calc"}, tmp_path)
+    assert result.returncode == 1
+    assert result.stdout == "", "stdout must stay clean — it is the MCP frame channel"
+    assert "refusing" in result.stderr
+
+
+@needs_node
+def test_shim_writes_nothing_to_stdout_when_no_runner_is_found(tmp_path):
+    """With an empty PATH there is no uvx, no pipx, no selvedge-server."""
+    result = _run_shim({}, tmp_path)
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr.strip(), "failure must explain itself on stderr"
+
+
+@needs_node
+def test_shim_prefers_uvx_and_passes_the_pinned_spec(tmp_path):
+    """Selection order and the pin both matter; assert them together."""
+    marker = tmp_path / "called.txt"
+    for name in ("uvx", "pipx"):
+        shim = tmp_path / name
+        shim.write_text(f'#!/bin/sh\necho "{name} $*" >> "{marker}"\n')
+        shim.chmod(0o755)
+    result = _run_shim({}, tmp_path)
+    assert result.stdout == ""
+    called = marker.read_text() if marker.exists() else ""
+    assert called.startswith("uvx "), f"expected uvx first, got: {called!r}"
+    assert f"selvedge=={_VERSION}" in called, f"pin not passed through: {called!r}"
+    assert result.returncode == 0
+
+
+@needs_node
+def test_shim_latest_unpins(tmp_path):
+    marker = tmp_path / "called.txt"
+    shim = tmp_path / "uvx"
+    shim.write_text(f'#!/bin/sh\necho "uvx $*" >> "{marker}"\n')
+    shim.chmod(0o755)
+    _run_shim({"SELVEDGE_VERSION": "latest"}, tmp_path)
+    called = marker.read_text()
+    assert "--from selvedge " in called or called.rstrip().endswith("selvedge-server")
+    assert "selvedge==" not in called, f"latest should unpin: {called!r}"
+
+
+def test_plugin_registers_every_selvedge_hook():
+    """The plugin manifest and the settings installer must agree.
+
+    Two independent copies of "which hooks exist" — `hooks/hooks.json` for the
+    plugin install path and `setup.SELVEDGE_HOOKS` for the wizard path — is
+    exactly the shape that drifts. This pins them together.
+    """
+    import json
+    from pathlib import Path
+
+    from selvedge.setup import SELVEDGE_HOOKS
+
+    root = Path(__file__).resolve().parent.parent
+    manifest = json.loads((root / "hooks" / "hooks.json").read_text())
+    assert set(manifest["hooks"]) == set(SELVEDGE_HOOKS), (
+        "hooks/hooks.json and selvedge.setup.SELVEDGE_HOOKS disagree on which "
+        "hooks Selvedge ships"
+    )
+
+    for event, entries in manifest["hooks"].items():
+        command, matcher = SELVEDGE_HOOKS[event]
+        subcommand = command.split()[-1]
+        launched = entries[0]["hooks"][0]["command"]
+        assert launched.endswith(f"selvedge-plugin-hook {subcommand}"), (
+            f"{event} launches {launched!r}, not the {subcommand} subcommand"
+        )
+        # Tool-scoped hooks carry a matcher; session-scoped ones must not.
+        assert ("matcher" in entries[0]) is (matcher is not None)
+
+
+def test_plugin_hook_subcommands_are_real():
+    """Every command in the manifest must be a subcommand the CLI dispatches."""
+    import json
+    from pathlib import Path
+
+    from selvedge.hooks.cli import _HOOKS
+
+    root = Path(__file__).resolve().parent.parent
+    manifest = json.loads((root / "hooks" / "hooks.json").read_text())
+    for entries in manifest["hooks"].values():
+        subcommand = entries[0]["hooks"][0]["command"].split()[-1]
+        assert subcommand in _HOOKS, f"{subcommand!r} is not a selvedge-hook subcommand"
+
+
+# ---------------------------------------------------------------------------
+# Description sync
+#
+# The repo carried five different one-liners and none was canonical.
+# `pyproject.toml`'s becomes the PyPI summary, which downstream directory
+# cards (Glama, mcpservers.org) echo verbatim — so a drifted line there
+# propagates to surfaces nobody on this repo controls. Enforced like version
+# sync, and for the same reason: it went wrong silently three releases running.
+# ---------------------------------------------------------------------------
+
+
+def _canonical_description() -> str:
+    """The canonical line, read from pyproject — the root of the propagation."""
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    text = (root / "pyproject.toml").read_text()
+    match = re.search(r'^description = "(.*)"$', text, re.M)
+    assert match, "pyproject.toml has no description"
+    return match.group(1)
+
+
+def test_description_sync_across_manifests():
+    """Every short-description surface carries the identical canonical line."""
+    import json
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    canonical = _canonical_description()
+
+    def _json(rel):
+        return json.loads((root / rel).read_text())
+
+    marketplace = _json(".claude-plugin/marketplace.json")
+    surfaces = {
+        "server.json": _json("server.json")["description"],
+        ".claude-plugin/plugin.json": _json(".claude-plugin/plugin.json")["description"],
+        "npm/package.json": _json("npm/package.json")["description"],
+        ".claude-plugin/marketplace.json:metadata": marketplace["metadata"]["description"],
+        ".claude-plugin/marketplace.json:plugin": marketplace["plugins"][0]["description"],
+    }
+    drifted = {name: value for name, value in surfaces.items() if value != canonical}
+    assert not drifted, (
+        "these descriptions differ from the canonical line in pyproject.toml "
+        f"(which becomes the PyPI summary directories echo): {list(drifted)}"
+    )
+
+
+def test_canonical_description_fits_the_mcp_registry_limit():
+    """The MCP Registry rejects a description over 100 characters.
+
+    Learned the hard way on v0.3.10: PyPI accepted a 225-character summary and
+    the registry answered `422 {"message": "expected length <= 100"}`, so the
+    package published and its registry entry did not. The cap is external and
+    unnegotiable, so it belongs in a test rather than in someone's memory.
+    """
+    canonical = _canonical_description()
+    assert len(canonical) <= 100, (
+        f"canonical description is {len(canonical)} chars; the MCP Registry "
+        "rejects anything over 100, which fails `publish-mcp-registry` AFTER "
+        "PyPI has already published — i.e. unfixable without a new version"
+    )
+
+
+def test_manifest_long_description_contains_the_canonical_line():
+    """`manifest.json` may elaborate — it may not say something different."""
+    import json
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    long_form = json.loads((root / "manifest.json").read_text())["description"]
+    canonical = _canonical_description()
+    assert long_form.startswith(canonical), (
+        "manifest.json's long description must open with the canonical line"
+    )
+
+
+def test_no_manifest_description_carries_a_release_specific_string():
+    """"New in vX" text goes stale the moment the next version ships.
+
+    `manifest.json` shipped "New in v0.3.9.2" to readers of v0.3.9.3. A
+    description is not a changelog; the CHANGELOG is.
+    """
+    import json
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    offenders = []
+    for rel in ("manifest.json", "server.json", ".claude-plugin/plugin.json",
+                "npm/package.json"):
+        text = json.loads((root / rel).read_text()).get("description", "")
+        if re.search(r"New in v\d", text, re.I):
+            offenders.append(rel)
+    marketplace = json.loads((root / ".claude-plugin" / "marketplace.json").read_text())
+    for label, text in (
+        ("marketplace:metadata", marketplace["metadata"]["description"]),
+        ("marketplace:plugin", marketplace["plugins"][0]["description"]),
+    ):
+        if re.search(r"New in v\d", text, re.I):
+            offenders.append(label)
+
+    assert not offenders, f"release-specific text in a description: {offenders}"
