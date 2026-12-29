@@ -1,5 +1,6 @@
 """SQLite storage layer for Selvedge."""
 
+import copy
 import functools
 import json
 import logging
@@ -7,6 +8,7 @@ import re
 import sqlite3
 import time
 import uuid
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -55,8 +57,8 @@ CREATE TABLE IF NOT EXISTS events (
     changeset_id TEXT NOT NULL DEFAULT '',
     metadata     TEXT NOT NULL DEFAULT '{}',
     -- Active memory v1 (v0.3.8, migration v3). NULLABLE on purpose — pre-v3
-    -- rows read back as NULL; new writes store '' for "absent". `expires_when`
-    -- ships now but its evaluator is deferred to v0.3.11.
+    -- rows read back as NULL; new writes store '' for "absent". The local-only
+    -- `expires_when` evaluator shipped in v0.3.11; see get_stale_decisions.
     revisit_after TEXT,
     expires_when  TEXT,
     -- Decision states + supersede flow (v0.3.9.1, migration v4). Same
@@ -221,6 +223,29 @@ def canonicalize_entity_path(entity_path: str) -> str:
     return canonical or trimmed
 
 
+# SQLite's built-in LIKE folds ASCII letters only. Match the read-side
+# exact equality OR escaped dotted-prefix predicate for import conflict
+# checks; do not change stored case or explicitly linked target eligibility.
+_SQLITE_LIKE_ASCII_FOLD = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"
+)
+
+
+def matches_dotted_entity_query(entity_path: str, query_path: str) -> bool:
+    """Match the storage's binary equality or escaped dotted-prefix LIKE.
+
+    Inputs are canonical paths; punctuation is literal, just as in _escape_like.
+    LIKE also stops at an embedded NUL, unlike SQL binary equality.
+    """
+    if entity_path == query_path:
+        return True
+    candidate = entity_path.split("\0", 1)[0].translate(_SQLITE_LIKE_ASCII_FOLD)
+    prefix = query_path.split("\0", 1)[0].translate(_SQLITE_LIKE_ASCII_FOLD)
+    if "\0" in query_path:
+        return candidate == prefix
+    return candidate.startswith(prefix + ".")
+
+
 def _parse_iso(ts: str) -> datetime:
     """Parse a stored canonical UTC timestamp into an aware ``datetime``.
 
@@ -242,9 +267,9 @@ def _parse_iso(ts: str) -> datetime:
 # for the git-history importer) is a removal by definition. ``reject``
 # (v0.3.11) counts too: the standing verdict on a rejected path is negative,
 # a later supersede can re-open it, and the digest names it as a dead path —
-# but in ``get_prior_attempts`` a reject that closes no earlier attempt
-# surfaces as its OWN row (the rejection IS the record), unlike the other
-# removal types, which only ever fold into the attempt they close.
+# but in ``get_prior_attempts`` an explicit reject/revert that closes no
+# earlier attempt surfaces as its OWN row (the verdict IS the record).
+# Implicit removal types only fold into the attempt they close.
 _REMOVAL_CHANGE_TYPES: frozenset[str] = frozenset(
     {"remove", "delete", "index_remove", "revert", "reject"}
 )
@@ -338,6 +363,68 @@ def _derive_path_status(events: list[dict]) -> str:
     if latest["change_type"] == "supersede":
         return "reopened"
     return "active"
+
+
+def _idless_supersede_target_id(
+    removals_on_path: Iterable[dict],
+    supersede_timestamp: str,
+) -> str:
+    """The single removal an id-less supersede re-opens, or ``""``.
+
+    Same rule as :meth:`SelvedgeStorage.log_supersede` and
+    :meth:`SelvedgeStorage.get_prior_attempts` (issue #30): an id-less
+    supersede re-opens at most the most recent removal on that path at or
+    before its write time. ``removals_on_path`` must be timestamp-ascending
+    so the last qualifying row is the latest. Empty string when nothing
+    precedes the supersede — a dangling re-open marker flips nothing.
+    """
+    s_ts = _parse_iso(supersede_timestamp)
+    preceding = [
+        rm for rm in removals_on_path if _parse_iso(rm["timestamp"]) <= s_ts
+    ]
+    return preceding[-1]["id"] if preceding else ""
+
+
+def _reopened_event_ids(
+    supersede_events: Iterable[dict],
+    removals: Iterable[dict],
+) -> set[str]:
+    """Ids of events a later supersede re-opens (explicit id or auto-link).
+
+    Conservative precision, matching ``log_supersede`` / issue #30:
+
+    * **Explicit** — ``change_type == "supersede"`` and ``supersedes == E.id``.
+      The id is the source of truth; path is not re-checked here (the
+      writer already constrained the target).
+    * **Auto-link** — an id-less supersede (``supersedes`` empty) re-opens
+      at most the single removal it would have auto-linked: the latest
+      prior removal on the *same* ``entity_path`` among
+      :data:`_REMOVAL_CHANGE_TYPES`. Earlier unrelated siblings on that
+      path stay un-reopened.
+
+    A weaker "any later supersede on the same path" filter is deliberately
+    not used — it over-filters a same-path ``revisit_after`` / ``stale_when``
+    sibling the supersede did not target.
+    """
+    reopened: set[str] = set()
+    removals_by_path: dict[str, list[dict]] = {}
+    for rm in removals:
+        removals_by_path.setdefault(rm["entity_path"], []).append(rm)
+    for path_removals in removals_by_path.values():
+        path_removals.sort(key=lambda e: e["timestamp"])
+
+    for s in supersede_events:
+        target = s.get("supersedes") or ""
+        if target:
+            reopened.add(target)
+            continue
+        linked = _idless_supersede_target_id(
+            removals_by_path.get(s["entity_path"], []),
+            s["timestamp"],
+        )
+        if linked:
+            reopened.add(linked)
+    return reopened
 
 
 def _trail_phase(change_type: str) -> str:
@@ -502,10 +589,55 @@ def _open_connection(db_path: Path) -> sqlite3.Connection:
 class SelvedgeStorage:
     """Thread-safe SQLite-backed event store."""
 
-    def __init__(self, db_path: Path):
+    def __init__(self, db_path: Path, *, read_only: bool = False):
+        """Open storage. Candidate read_only mode never initializes or migrates.
+
+        Reads include committed WAL data; each session owns one transaction.
+        SQLite may create/update WAL/SHM sidecars: this is not filesystem
+        write confinement. Separate query calls are separate snapshots.
+        """
+        if type(read_only) is not bool:
+            raise TypeError("read_only must be a bool")
+        self._read_only = read_only
+        self._snapshot_connection: sqlite3.Connection | None = None
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._init_db()
+        if read_only:
+            self.db_path = self.db_path.resolve(strict=True)
+            if not self.db_path.is_file():
+                raise ValueError("Read-only database must be an existing file")
+            self._validate_read_only_schema()
+        else:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._init_db()
+
+    def _require_writable(self) -> None:
+        if self._read_only:
+            raise PermissionError("Storage was opened read_only")
+
+    def _validate_read_only_schema(self) -> None:
+        from ._readonly_schema import REQUIRED_COLUMNS
+        from .migrations import MIGRATIONS
+
+        with self._session() as conn:
+            try:
+                ledger = [(row["version"], row["name"]) for row in
+                          conn.execute("SELECT version, name FROM schema_migrations")]
+                actual = set(ledger)
+                expected = {(migration.version, migration.name) for migration in MIGRATIONS}
+                if actual != expected or len(ledger) != len(expected):
+                    raise ValueError("Unsupported read-only schema migration ledger")
+                for table, columns in REQUIRED_COLUMNS.items():
+                    kind = conn.execute("SELECT type, sql FROM sqlite_master WHERE name=?", (table,)).fetchone()
+                    if kind is None or kind[0] != "table" or "VIRTUAL TABLE" in (kind[1] or "").upper():
+                        raise ValueError("Unsupported read-only schema table")
+                    # Historical ALTER TABLE migrations may append columns that
+                    # the fresh initializer places earlier. Reads address columns
+                    # by name (including SELECT * rows converted to mappings).
+                    present = {tuple(row)[1:] for row in conn.execute(f'PRAGMA table_info("{table}")')}
+                    if {column[1:] for column in columns} != present:
+                        raise ValueError("Unsupported read-only schema columns")
+            except sqlite3.DatabaseError as exc:
+                raise ValueError("Unsupported or invalid read-only database schema") from exc
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -519,7 +651,18 @@ class SelvedgeStorage:
         Retained for backward compatibility — direct use leaks connections
         unless the caller explicitly closes them.
         """
-        return _open_connection(self.db_path)
+        if not self._read_only:
+            return _open_connection(self.db_path)
+        conn = sqlite3.connect(self.db_path.as_uri() + "?mode=ro", uri=True,
+                               timeout=_BUSY_TIMEOUT_MS / 1000)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
+            return conn
+        except BaseException:
+            conn.close()
+            raise
 
     @contextmanager
     def _session(self, immediate: bool = False) -> Iterator[sqlite3.Connection]:
@@ -542,17 +685,42 @@ class SelvedgeStorage:
         usual locked/busy error, which :func:`_retry_on_locked` and the
         ``busy_timeout`` PRAGMA already handle.
         """
-        conn = _open_connection(self.db_path)
+        if immediate:
+            self._require_writable()
+        if self._snapshot_connection is not None:
+            yield self._snapshot_connection
+            return
+        conn = self._connect()
         try:
+            if self._read_only:
+                conn.execute("BEGIN")
             if immediate:
                 conn.execute("BEGIN IMMEDIATE")
             yield conn
-            conn.commit()
+            if not self._read_only:
+                conn.commit()
         except BaseException:
             conn.rollback()
             raise
         finally:
             conn.close()
+
+    @contextmanager
+    def _read_snapshot(self) -> Iterator["SelvedgeStorage"]:
+        """Pin related reads to one query-only transaction on a temporary view.
+
+        The original store remains thread-safe and holds no shared connection.
+        The view is scoped to this context and the calling thread. It does not
+        initialize, migrate or validate a legacy store as a new open would.
+        """
+        with self._session() as conn:
+            conn.execute("PRAGMA query_only=ON")
+            if not conn.in_transaction:
+                conn.execute("BEGIN")
+            snapshot = copy.copy(self)
+            snapshot._read_only = True
+            snapshot._snapshot_connection = conn
+            yield snapshot
 
     def _init_db(self) -> None:
         """
@@ -562,6 +730,7 @@ class SelvedgeStorage:
         migration runner uses a separate ``schema_migrations`` ledger so
         every additive change after v0.1.0 runs exactly once per DB.
         """
+        self._require_writable()
         with self._session() as conn:
             conn.execute(CREATE_TABLE_SQL)
             conn.execute(CREATE_TOOL_CALLS_SQL)
@@ -613,6 +782,7 @@ class SelvedgeStorage:
         ``BEGIN IMMEDIATE`` and re-checks emptiness under the lock so N
         processes opening a fresh DB append exactly one genesis record.
         """
+        self._require_writable()
         from . import __version__
 
         with self._session(immediate=True) as conn:
@@ -682,6 +852,7 @@ class SelvedgeStorage:
         chain head is read so two writers cannot fork the chain (§7.1 of the
         tamper-evidence proposal).
         """
+        self._require_writable()
         self._normalize_for_storage(event)
         with self._session(immediate=True) as conn:
             conn.execute(self._INSERT_SQL, self._event_row(event))
@@ -689,7 +860,9 @@ class SelvedgeStorage:
         return event
 
     @_retry_on_locked
-    def log_event_batch(self, events: Iterable[ChangeEvent]) -> list[ChangeEvent]:
+    def log_event_batch(
+        self, events: Iterable[ChangeEvent], *, require_disjoint_paths: Iterable[str] = ()
+    ) -> list[ChangeEvent]:
         """
         Persist multiple ChangeEvents in a single transaction.
 
@@ -700,11 +873,24 @@ class SelvedgeStorage:
         transaction with ONE head read for the whole batch, so importers
         are cheaper than a per-event design.
         """
+        self._require_writable()
         events = list(events)
         if not events:
             return events
         rows = [self._event_row(self._normalize_for_storage(e)) for e in events]
+        disjoint = {canonicalize_entity_path(path) for path in require_disjoint_paths}
         with self._session(immediate=True) as conn:
+            if disjoint:
+                # Include older pre-canonicalization rows; applying exactly
+                # the storage normalization prevents alias bypass.
+                for row in conn.execute("SELECT DISTINCT entity_path FROM events"):
+                    existing = canonicalize_entity_path(row["entity_path"])
+                    if any(
+                        matches_dotted_entity_query(existing, path)
+                        or matches_dotted_entity_query(path, existing)
+                        for path in disjoint
+                    ):
+                        raise ValueError("receiver already contains history overlapping an explicit imported decision")
             conn.executemany(self._INSERT_SQL, rows)
             chain.append_event_records(conn, events)
         return events
@@ -758,6 +944,7 @@ class SelvedgeStorage:
         the date to check it again both belong on the event. They were
         previously accepted by ``log_change``, validated, and then dropped.
         """
+        self._require_writable()
         canonical = canonicalize_entity_path(entity_path)
         prefix = f"{_escape_like(canonical)}.%"
         with self._session() as conn:
@@ -832,20 +1019,20 @@ class SelvedgeStorage:
 
         Emits a ``rename`` event on ``old_path`` and a ``create`` event on
         ``new_path`` whose ``metadata.renamed_from`` records the canonical old
-        path. This is the same shape the SQL DDL / Alembic importers already
-        emit internally, so a later ``blame`` / ``diff`` on the new path
-        surfaces the rename history instead of returning empty. Both paths run
+        path. Like the dual-event importer pattern, the new-path
+        ``blame`` / ``diff`` can show the create event. Prior history remains
+        on the old path; query it separately. Both paths run
         through the shared write chokepoint, so both land canonicalized.
 
         ``revisit_after`` / ``expires_when`` / ``constraint`` / ``stale_when``
-        land on the ``create`` event only. The rename event on the old path is a
-        tombstone — the entity that survives the rename is the new path, so
-        duplicating the decision onto both would make one rename surface
-        twice in ``stale`` and leave the nudge reading a value on a path
-        nobody will touch again.
+        land on the ``create`` event only. The new path represents the
+        surviving entity, so duplicating the decision onto both would make
+        one rename surface twice in ``stale`` and leave the nudge reading a
+        value on the old path.
 
         Returns the two stored events ``[rename, create]``, oldest first.
         """
+        self._require_writable()
         canonical_old = canonicalize_entity_path(old_path)
         rename_event = ChangeEvent(
             entity_path=old_path,
@@ -899,6 +1086,7 @@ class SelvedgeStorage:
         Returns:
             Number of events updated.
         """
+        self._require_writable()
         cutoff = normalize_timestamp(
             (datetime.now(timezone.utc) - timedelta(minutes=window_minutes)).isoformat()
         )
@@ -947,6 +1135,7 @@ class SelvedgeStorage:
         Older callers passing only the original five positional args
         keep working: ``agent`` defaults to ''.
         """
+        self._require_writable()
         try:
             with self._session() as conn:
                 conn.execute(
@@ -995,7 +1184,10 @@ class SelvedgeStorage:
         Paths are canonicalized here because ``tool_calls`` stores the raw
         agent-supplied value (same posture as ``get_stale_decisions``).
         """
-        clauses = ["tool_name = ?", "entity_path != ''"]
+        # Failed or rejected lookups are diagnostic receipts, not evidence
+        # that a caller completed recall. Legacy success=1 receipts retain
+        # their existing interpretation (the old schema cannot distinguish).
+        clauses = ["tool_name = ?", "entity_path != ''", "success = 1"]
         params: list = [tool_name]
         if since:
             clauses.append("timestamp >= ?")
@@ -1008,17 +1200,17 @@ class SelvedgeStorage:
             rows = conn.execute(sql, params).fetchall()
         return [canonicalize_entity_path(r["entity_path"]) for r in rows]
 
-    def get_last_tool_call_timestamp(self) -> str | None:
-        """
-        Return the most recent ``tool_calls`` timestamp, or None if empty.
+    def get_last_tool_call_timestamp(self, *, successful_only: bool = False) -> str | None:
+        """Return the latest recorded timestamp, or None when no row qualifies.
 
-        Used by ``selvedge doctor`` as a proxy for "is the agent actually
-        wired up to this DB" — a long gap (or no entries at all) usually
-        means the MCP server isn't connected to the right database.
+        Both CLI and MCP paths write these observations, sometimes before the
+        operation runs. A row marked successful is not proof of transport,
+        client wiring, activation or completion.
         """
+        where = " WHERE success = 1" if successful_only else ""
         with self._session() as conn:
             row = conn.execute(
-                "SELECT timestamp FROM tool_calls ORDER BY timestamp DESC LIMIT 1"
+                f"SELECT timestamp FROM tool_calls{where} ORDER BY timestamp DESC LIMIT 1"
             ).fetchone()
         return row[0] if row else None
 
@@ -1072,6 +1264,7 @@ class SelvedgeStorage:
         gates first; :func:`selvedge.prune.run_events_prune` is the supported
         entry point and re-checks the environment itself.
         """
+        self._require_writable()
         with self._session(immediate=True) as conn:
             # Count the chained casualties BEFORE the DELETE, in the same
             # immediate transaction, so the tombstone matches exactly what
@@ -1102,6 +1295,7 @@ class SelvedgeStorage:
         lands in v0.3.10 alongside ``.selvedge/config.toml`` and an
         explicit ``SELVEDGE_DESTRUCTIVE=1`` gate.
         """
+        self._require_writable()
         with self._session() as conn:
             cursor = conn.execute(
                 "DELETE FROM tool_calls WHERE timestamp < ?",
@@ -1143,6 +1337,8 @@ class SelvedgeStorage:
         ``rewrites`` list (``{id, from, to}``), and the ``collisions`` list
         (``{canonical, paths}``).
         """
+        if apply:
+            self._require_writable()
         with self._session(immediate=apply) as conn:
             rows = conn.execute("SELECT id, entity_path FROM events").fetchall()
             rows_scanned = len(rows)
@@ -1421,13 +1617,15 @@ class SelvedgeStorage:
         Powers the session-start digest's wedge section. Derived from the
         append-only log the same way `get_decision_status` derives it — an
         entity counts as reverted when its latest event is a removal, so a
-        later `supersede` correctly drops it off this list.
+        later `supersede` correctly drops it off this list. Include the
+        source event id so review annotations cannot leak between decisions
+        on the same entity path.
         """
         placeholders = ",".join("?" for _ in _REMOVAL_CHANGE_TYPES)
         with self._session() as conn:
             rows = conn.execute(
                 f"""
-                SELECT e.entity_path, e.reasoning, e.timestamp, e.change_type
+                SELECT e.id, e.entity_path, e.reasoning, e.timestamp, e.change_type
                 FROM events e
                 JOIN (
                     SELECT entity_path, MAX(timestamp) AS latest
@@ -1561,8 +1759,8 @@ class SelvedgeStorage:
     ) -> dict:
         """Build one ``get_prior_attempts`` result row from an event dict.
 
-        Shared by the attempt rows and the standalone-reject rows (v0.3.11)
-        so the two can't drift on the eight always-present trail keys.
+        Shared by attempt rows and standalone explicit-verdict rows so they
+        can't drift on the eight always-present trail keys.
         ``match_type`` records how the row was found (v0.3.9.1): "exact" for
         entity-path lookups, "substring" for description mode; the optional
         semantic layer contributes "fuzzy" rows with a real ``similarity`` —
@@ -1618,13 +1816,13 @@ class SelvedgeStorage:
         within ``window_minutes``, else ``proximity_low`` (active attempts
         are always ``proximity_low``).
 
-        **Standalone rejections (v0.3.11).** A ``reject`` event that closes
-        no earlier attempt — "we considered this and decided against it"
-        with nothing ever written — surfaces as its OWN row with
-        ``outcome="rejected"`` and ``confidence="exact"``; its
-        ``outcome_reasoning`` is its own reasoning (the rejection IS the
-        record). A later supersede re-opens it to ``outcome="reopened"``
-        like any other closed verdict.
+        **Standalone explicit verdicts.** A ``reject`` or ``revert`` event
+        that closes no earlier recorded attempt surfaces as its OWN row
+        with ``outcome="rejected"`` or ``"reverted"`` and
+        ``confidence="exact"``. This includes imported reverts whose
+        original attempt predates the local store. ``outcome_reasoning``
+        is the verdict's own reasoning. A later supersede re-opens only
+        its linked verdict to ``outcome="reopened"``, like a paired verdict.
 
         Conservative-recall posture: ``min_confidence="proximity_high"`` (the
         default) returns only the high-confidence "tried then rejected"
@@ -1643,10 +1841,9 @@ class SelvedgeStorage:
         semantic layer contributes ``fuzzy`` rows), and ``similarity``
         (``0.0`` unless the row came from a fuzzy match). Together they read
         as the full trail: tried → reverted → re-opened. Removal events are
-        folded into the attempt they close and never appear on their own —
-        with the one v0.3.11 exception above: a ``reject`` closing nothing
-        appears as its own ``outcome="rejected"`` row. Newest first, capped
-        at ``limit``.
+        folded into the attempt they close; an explicit ``reject`` or
+        ``revert`` closing nothing appears as its own verdict row instead.
+        Newest first, capped at ``limit``.
         """
         with self._session() as conn:
             if entity_path:
@@ -1695,6 +1892,28 @@ class SelvedgeStorage:
             supersede_events = [e for e in events if e["change_type"] == "supersede"]
             path_status = _derive_path_status(events)
 
+            # A dense path can otherwise scan every removal for every
+            # attempt (and every id-less supersede). Small paths keep the
+            # original scan to avoid building an index they do not need.
+            # The SQL order is lexical, so legacy mixed-offset/precision
+            # timestamps may not be chronological. Never sort those rows:
+            # the original walk deliberately selects in SQL order.
+            removal_times: list[datetime] | None = None
+            # Conservative cutoff: the work estimate cannot reach 4096
+            # on paths with <=127 rows, keeping ordinary histories on the
+            # legacy scan while indexing genuinely dense timelines.
+            dense = len(removals) * max(1, len(events) - len(removals)) >= 4096
+            if dense:
+                try:
+                    parsed = [_parse_iso(rm["timestamp"]) for rm in removals]
+                    if all(a <= b for a, b in zip(parsed, parsed[1:], strict=False)):
+                        removal_times = parsed
+                except (AttributeError, TypeError, ValueError, OverflowError):
+                    # Preserve the legacy scan's lazy error behavior. An
+                    # invalid tail may never be reached by a first-match
+                    # attempt, so building the index must not raise.
+                    pass
+
             # Resolve each ID-LESS supersede to the single removal it
             # re-opens: the most recent removal at its write time — the same
             # rule log_supersede's auto-link applies (GitHub issue #30: the
@@ -1706,23 +1925,40 @@ class SelvedgeStorage:
             for s in supersede_events:
                 if s["supersedes"]:
                     continue
-                s_ts = _parse_iso(s["timestamp"])
-                preceding = [
-                    rm for rm in removals if _parse_iso(rm["timestamp"]) <= s_ts
-                ]
-                if preceding:
-                    idless_targets[s["id"]] = preceding[-1]["id"]
+                if removal_times is None:
+                    linked = _idless_supersede_target_id(removals, s["timestamp"])
+                else:
+                    index = bisect_right(removal_times, _parse_iso(s["timestamp"])) - 1
+                    linked = removals[index]["id"] if index >= 0 else ""
+                if linked:
+                    idless_targets[s["id"]] = linked
+
+            # Match next(...) in original order, not the last supersede.
+            # Retain the original scanner for unusual legacy removal IDs:
+            # the old comparison can match an empty or NULL target.
+            first_supersedes: dict[str, dict] | None = None
+            if dense and all(
+                isinstance(rm["id"], str) and rm["id"] for rm in removals
+            ):
+                first_supersedes = {}
+                for s in supersede_events:
+                    for target in (s["supersedes"], idless_targets.get(s["id"])):
+                        if isinstance(target, str) and target:
+                            first_supersedes.setdefault(target, s)
 
             def _superseding_of(
                 closed: dict,
                 supersede_events: list[dict] = supersede_events,
                 idless_targets: dict[str, str] = idless_targets,
+                first_supersedes: dict[str, dict] | None = first_supersedes,
             ) -> dict | None:
                 """The supersede that re-opens ``closed``, or None.
 
                 An explicit id-link only re-opens ITS removal; an id-less
                 supersede only re-opens the one removal it resolves to.
                 """
+                if first_supersedes is not None:
+                    return first_supersedes.get(closed["id"])
                 return next(
                     (
                         s
@@ -1739,14 +1975,18 @@ class SelvedgeStorage:
                 if e["change_type"] in _REMOVAL_CHANGE_TYPES:
                     continue  # removals surface via the attempt they close
                 attempt_ts = _parse_iso(e["timestamp"])
-                closing = next(
-                    (
-                        rm
-                        for rm in removals
-                        if _parse_iso(rm["timestamp"]) >= attempt_ts
-                    ),
-                    None,
-                )
+                if removal_times is None:
+                    closing = next(
+                        (
+                            rm
+                            for rm in removals
+                            if _parse_iso(rm["timestamp"]) >= attempt_ts
+                        ),
+                        None,
+                    )
+                else:
+                    index = bisect_left(removal_times, attempt_ts)
+                    closing = removals[index] if index < len(removals) else None
                 if closing is not None:
                     closing_ids.add(closing["id"])
                 paired.append((e, closing))
@@ -1788,18 +2028,23 @@ class SelvedgeStorage:
                     )
                 )
 
-            # Standalone rejections: a reject that closed no earlier attempt
-            # is itself the record — surface it as its own exact-tier row.
-            for rj in removals:
-                if rj["change_type"] != "reject" or rj["id"] in closing_ids:
+            # An explicit verdict is evidence even when the original attempt
+            # was never recorded (for example a pre-Selvedge Git revert).
+            # Paired verdicts stay folded into their attempt: no duplicate row.
+            for verdict in removals:
+                if (
+                    verdict["change_type"] not in _EXPLICIT_VERDICT_CHANGE_TYPES
+                    or verdict["id"] in closing_ids
+                ):
                     continue
-                superseding = _superseding_of(rj)
+                superseding = _superseding_of(verdict)
+                outcome = "rejected" if verdict["change_type"] == "reject" else "reverted"
                 results.append(
                     self._annotate_attempt(
-                        rj,
-                        outcome="reopened" if superseding is not None else "rejected",
+                        verdict,
+                        outcome="reopened" if superseding is not None else outcome,
                         confidence="exact",
-                        outcome_reasoning=rj["reasoning"],
+                        outcome_reasoning=verdict["reasoning"],
                         superseding=superseding,
                         path_status=path_status,
                         match_type="exact" if entity_path else "substring",
@@ -1827,7 +2072,9 @@ class SelvedgeStorage:
             ``"no_history"``, from the latest event (see
             :func:`_derive_path_status`).
           - ``status_line`` — a one-line, templated, deterministic summary
-            suitable for printing verbatim. No LLM call.
+            suitable for printing verbatim. Explicit ``reject`` events read
+            "rejected" here; the machine ``status`` and trail ``phase`` keep
+            the existing "reverted" negative-verdict bucket. No LLM call.
           - ``trail`` — the events oldest-first, each annotated with a
             ``phase`` key (``tried`` / ``reverted`` / ``reopened``) and a
             derived ``superseded_by`` id (``""`` when nothing links it), so
@@ -1864,7 +2111,9 @@ class SelvedgeStorage:
             when = latest["timestamp"][:10]
             why = (latest["reasoning"] or "").strip()
             why_part = f": {why}" if why else ""
-            if status == "reverted":
+            if latest["change_type"] == "reject":
+                status_line = f"rejected (on {when}){why_part}"
+            elif status == "reverted":
                 status_line = f"reverted ({latest['change_type']} on {when}){why_part}"
             elif status == "reopened":
                 status_line = f"re-opened (superseded on {when}){why_part}"
@@ -1963,6 +2212,14 @@ class SelvedgeStorage:
         Filterable by ``entity_path`` (exact + ``.`` prefix), ``project``,
         and ``agent``.
 
+        **Superseded events are excluded.** A candidate ``E`` is skipped
+        when a later ``supersede`` re-opens it — explicit
+        (``supersedes == E.id``) or the issue #30 auto-link (an id-less
+        supersede re-opens at most the latest prior removal on that path).
+        A same-path sibling the supersede did not target still surfaces.
+        Expired-but-not-superseded still surfaces: closing the loop takes
+        an explicit ``supersede``.
+
         Each result is the event dict (NULL columns coalesced to ``""``) plus
         ten always-present keys: ``flag`` (``expired`` / ``revisit_due`` /
         ``review_suggested`` / ``manual_review`` — that precedence when
@@ -2011,13 +2268,38 @@ class SelvedgeStorage:
             if not candidates:
                 return []
 
+            # Events a later supersede re-opens — explicit id-link or the
+            # issue #30 auto-link (id-less → latest prior removal on that
+            # path). Fetched once so the per-candidate loop stays a set
+            # membership test. Same rule as log_supersede / prior_attempts;
+            # not a path+time filter, which would drop untargeted siblings.
+            supersede_rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, entity_path, timestamp, supersedes "
+                    "FROM events WHERE change_type = 'supersede'"
+                ).fetchall()
+            ]
+            reopened_ids: set[str] = set()
+            if supersede_rows:
+                removal_placeholders = ",".join("?" for _ in _REMOVAL_CHANGE_TYPES)
+                removal_rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        f"SELECT id, entity_path, timestamp FROM events "
+                        f"WHERE change_type IN ({removal_placeholders})",
+                        tuple(sorted(_REMOVAL_CHANGE_TYPES)),
+                    ).fetchall()
+                ]
+                reopened_ids = _reopened_event_ids(supersede_rows, removal_rows)
+
             # Active-use telemetry, fetched once: all entity-scoped read-tool
             # calls. Small in practice; matched in Python so the dotted-prefix
             # logic isn't tangled up in LIKE-escaping both directions.
             placeholders = ",".join("?" for _ in _ACTIVE_USE_TOOLS)
             tool_rows = conn.execute(
                 f"SELECT entity_path, timestamp FROM tool_calls "
-                f"WHERE tool_name IN ({placeholders}) AND entity_path != ''",
+                f"WHERE tool_name IN ({placeholders}) AND entity_path != '' AND success = 1",
                 tuple(sorted(_ACTIVE_USE_TOOLS)),
             ).fetchall()
             # Pre-parse tool-call timestamps to aware datetimes so the
@@ -2056,6 +2338,8 @@ class SelvedgeStorage:
             for row in candidates:
                 ev = dict(row)
                 ev_ts = _parse_iso(ev["timestamp"])
+                if ev["id"] in reopened_ids:
+                    continue  # later supersede re-opened this verdict
 
                 # Rule 1: revisit date passed + active use.
                 due_dt = None

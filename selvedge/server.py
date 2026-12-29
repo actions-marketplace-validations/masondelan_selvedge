@@ -41,13 +41,14 @@ from pydantic import Field
 from . import __version__
 from .config import get_db_path
 from .expires_when import validate_expires_when
-from .logging_config import configure_logging
+from .logging_config import configure_logging, configure_mcp_validation_logging
 from .models import ChangeEvent
 from .presenters import (
     BlameResult,
     blame_payload,
     changeset_payload,
     prior_attempts_payload,
+    prior_attempts_report,
 )
 from .storage import SelvedgeStorage
 from .timeutil import normalize_revisit_after, parse_time_string
@@ -120,6 +121,12 @@ mcp = FastMCP(
 #: exception where this surface's convention is an error payload. Well above
 #: any real page size.
 _MAX_LIMIT = 1000
+
+#: Upper bound on ``prior_attempts.window_minutes``. The documented default
+#: is 10080 (7 days); that value must remain both the Field default and a
+#: legal explicit argument. Do not reuse ``_MAX_LIMIT`` here — that ceiling
+#: is for pagination ``limit`` fields only.
+_MAX_WINDOW_MINUTES = 10080
 
 _storage: SelvedgeStorage | None = None
 
@@ -392,8 +399,8 @@ def log_change(
                 "together with change_type='rename' and put the NEW path in "
                 "entity_path. Selvedge records the dual-event rename pattern: a "
                 "'rename' event on the old path and a 'create' event on the new "
-                "path whose metadata.renamed_from points back to the old one, so "
-                "blame/diff/prior_attempts on the new path still see the history. "
+                "path with metadata.renamed_from referencing the old path. "
+                "Query the old path separately for its prior history. "
                 "Leave empty for any non-rename change."
             ),
         ),
@@ -411,7 +418,9 @@ def log_change(
     Renames: pass the new path in `entity_path`, set `change_type="rename"`,
     and pass the old path in `rename_from`. Selvedge then writes two events —
     a `rename` on the old path and a `create` on the new path with
-    `metadata.renamed_from` set — so the entity's history follows it. Example:
+    `metadata.renamed_from` set. Reads do not follow that reference; use
+    blame/diff on the new path to find it and query the old path separately
+    for prior history. Example:
 
         log_change(
             entity_path="src/auth/session.py::login",   # new path
@@ -809,7 +818,7 @@ def prior_attempts(
                 "Confidence floor. 'proximity_high' (default) returns the "
                 "high-signal rows: attempts closed by an explicit revert/"
                 "reject (confidence 'exact' — always clears this floor, "
-                "including standalone rejections) plus attempts reverted "
+                "including standalone verdicts) plus attempts reverted "
                 "within the window. Pass 'proximity_low' to also see the "
                 "noisy tail (still-active changes and far-apart reverts)."
             ),
@@ -820,7 +829,7 @@ def prior_attempts(
         Field(
             default=10080,
             ge=1,
-            le=_MAX_LIMIT,
+            le=_MAX_WINDOW_MINUTES,
             description=(
                 "Proximity window in minutes for the add->remove revert "
                 "heuristic — the tiebreaker for IMPLICIT removal types only. "
@@ -835,57 +844,73 @@ def prior_attempts(
         int,
         Field(default=20, ge=1, le=_MAX_LIMIT, description="Maximum number of results."),
     ] = 20,
-) -> list[dict]:
-    """Prior change attempts on an entity, each with an inferred outcome.
+    output_format: Annotated[
+        str, Field(default="rows", description="rows (default) or report-v1 for versioned query integrity, warnings and event-only attempts.")
+    ] = "rows",
+) -> list[dict] | dict:
+    """Recall prior attempts BEFORE editing an entity.
 
-    Call this BEFORE editing an entity. If the same change was tried before
-    and reverted, you get the prior `reasoning` and `change_type` plus an
-    inferred `outcome` — so you can change your plan instead of repeating a
-    rejected approach.
+    Returns event rows with source IDs/reasoning and an outcome trail:
+    reverted, rejected (standalone reject), reopened (linked supersede), or
+    active. A standalone revert retains its own record. Explicit verdicts
+    have exact confidence; implicit removals use the proximity window.
+    Exact describes recorded provenance, not correctness. outcome_reasoning
+    explains the verdict; superseded_by and supersede_reasoning link its
+    revision; current_status describes the entity. match_type is exact,
+    substring or fuzzy, with similarity for fuzzy matches.
 
-    Each result is a change event plus the trail fields: `outcome`
-    ("reverted" — a later removal on the path; "reopened" — closed but a
-    later supersede re-opened it; "rejected" — a standalone `reject` event
-    that closed no earlier attempt, surfaced as its own row whose reasoning
-    IS the record; "active"), `confidence` ("exact" — the attempt was closed
-    by an explicit revert/reject, or the row is a standalone rejection;
-    "proximity_high" / "proximity_low" — the add->remove window heuristic
-    for implicit removals), `outcome_reasoning` (WHY it was rejected),
-    `superseded_by` + `supersede_reasoning` (the re-open, when present), and
-    `current_status` — the entity's standing now. Treat "reverted" and
-    "rejected" as "don't repeat this without a supersede"; "reopened" means
-    the old verdict no longer stands. Together they read: tried → reverted →
-    re-opened. Templated and deterministic — no LLM call; pull-only.
+    Default rows preserve legacy keys and do not check chain integrity.
+    Clean no-match is []. Explicit fuzzy fallback can include a note row.
 
-    Conservative by design — `min_confidence` defaults to "proximity_high",
-    so an empty list (nothing clearly tried-and-rejected) is the normal,
-    preferred answer over a speculative false positive; "exact" rows always
-    clear that default floor. Pass `min_confidence="proximity_low"` to widen
-    recall. Rows carry `match_type` ("exact" / "substring" / "fuzzy") and
-    `similarity`.
+    output_format="report-v1" returns format="selvedge.prior-attempts/1",
+    event-only attempts, query_status (matched/no_match), warnings and
+    integrity (intact/failed/unknown, scope=local_chain_snapshot, reason).
+    The bounded check uses the recall snapshot; it does not prove advice,
+    identity, authenticity or completeness. No-match is not approval. CLI
+    --json-report returns the same report. Local, deterministic, no LLM call.
     """
     storage = get_storage()
-    storage.record_tool_call("prior_attempts", entity_path=entity_path)
+
+    def failed(label: str, message: str) -> list[dict]:
+        storage.record_tool_call(
+            "prior_attempts", entity_path=entity_path, success=False, error_msg=label,
+        )
+        return [{"error": message}]
+
     if not entity_path and not description and not fuzzy:
-        return [
-            {"error": "prior_attempts requires entity_path, description, or fuzzy"}
-        ]
+        return failed("missing_query", "prior_attempts requires entity_path, description, or fuzzy")
     if min_confidence not in ("proximity_high", "proximity_low"):
-        return [
-            {"error": "min_confidence must be 'proximity_high' or 'proximity_low'"}
-        ]
-    results: list[dict] = []
-    results, _notices = prior_attempts_payload(
-        storage,
-        entity_path=entity_path,
-        description=description,
-        fuzzy=fuzzy,
-        min_confidence=min_confidence,
-        window_minutes=window_minutes,
-        limit=limit,
-    )
-    # The notices are for a human terminal; the rows already carry the same
-    # information in their always-present `note` field.
+        return failed("invalid_min_confidence", "min_confidence must be 'proximity_high' or 'proximity_low'")
+    if output_format not in ("rows", "report-v1"):
+        return failed("invalid_output_format", "output_format must be 'rows' or 'report-v1'")
+    try:
+        results: list[dict] | dict
+        if output_format == "report-v1":
+            results = prior_attempts_report(
+                storage, entity_path=entity_path, description=description, fuzzy=fuzzy,
+                min_confidence=min_confidence, window_minutes=window_minutes, limit=limit,
+            )
+        else:
+            results, _notices = prior_attempts_payload(
+                storage,
+                entity_path=entity_path,
+                description=description,
+                fuzzy=fuzzy,
+                min_confidence=min_confidence,
+                window_minutes=window_minutes,
+                limit=limit,
+            )
+            # The notices are for a human terminal; the rows already carry the same
+            # information in their always-present `note` field.
+    except Exception:
+        # Do not persist exception text, which may contain local paths or data.
+        storage.record_tool_call(
+            "prior_attempts", entity_path=entity_path, success=False, error_msg="lookup_failed",
+        )
+        raise
+    # A completed lookup, including a valid empty result, acknowledges recall.
+    # Merely calling the tool must not satisfy the pre-edit recall hook.
+    storage.record_tool_call("prior_attempts", entity_path=entity_path)
     return results
 
 
@@ -933,7 +958,10 @@ def stale_decisions(
     whose `stale_when` text shares keywords with a LATER change event — the
     named invalidation evidence may have happened. Surfacing only: nothing
     is un-retired automatically; follow up with a `supersede` if the
-    condition really was triggered.
+    condition really was triggered. A later `supersede` that re-opens the
+    candidate (explicit `supersedes` id, or the same id-less auto-link
+    `prior_attempts` uses) drops it from this list; a same-path sibling
+    the supersede did not target still surfaces.
 
     Each result is the change event plus `flag`, `revisit_due`,
     `days_overdue`, `active_use_signals`, `matched_terms`,
@@ -1024,6 +1052,7 @@ def main() -> None:
     # Configure structured logging once per process. Verbosity is controlled
     # by SELVEDGE_LOG_LEVEL (default WARNING).
     configure_logging()
+    configure_mcp_validation_logging()
 
     # Opt-in anonymous heartbeat (off by default). Safe on the stdio
     # channel: unlike the CLI's update check, telemetry never writes to

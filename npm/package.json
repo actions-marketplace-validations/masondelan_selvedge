@@ -1,8 +1,8 @@
 {
   "name": "selvedge-mcp",
-  "version": "0.3.11",
-  "pypiVersion": "0.3.11",
-  "description": "Decision provenance for AI-coded codebases: the why, and what was already tried and rejected.",
+  "version": "0.3.22",
+  "pypiVersion": "0.3.22",
+  "description": "Persistent decision memory for AI agents: rationale, rejected approaches, and entity history.",
   "bin": {
     "selvedge-mcp": "bin/selvedge-mcp.js"
   },
@@ -18,13 +18,13 @@
     "mcp-server",
     "model-context-protocol",
     "ai",
-    "claude",
-    "cursor",
     "changelog",
     "codebase",
     "memory",
     "devtools",
-    "selvedge"
+    "selvedge",
+    "agent-memory",
+    "decision-memory"
   ],
   "author": "Mason Delan <masondelan@gmail.com>",
   "license": "MIT",

@@ -34,7 +34,9 @@ from pathlib import Path
 import click
 from rich import box
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
+from rich.text import Text
 
 from . import backup as backup_mod
 from . import diagnostics as diagnostics_mod
@@ -46,7 +48,12 @@ from .config import get_db_path, init_project, resolve_setting
 from .expires_when import validate_expires_when
 from .logging_config import configure_logging
 from .models import ChangeEvent, ChangeType
-from .presenters import blame_payload, changeset_payload, prior_attempts_payload
+from .presenters import (
+    blame_payload,
+    changeset_payload,
+    prior_attempts_payload,
+    prior_attempts_report,
+)
 from .storage import SelvedgeStorage
 from .timeutil import normalize_revisit_after, parse_time_string, parse_window_minutes
 from .validation import (
@@ -60,6 +67,19 @@ from .validation import (
 
 console = Console()
 err_console = Console(stderr=True)
+
+# Honest stand-in when an event was recorded with empty reasoning.
+# Display-only: JSON keeps ``reasoning: ""``. Does not imply the event is invalid.
+_REASON_NOT_RECORDED = "Reason not recorded"
+
+# Trail labels in prior-attempts are padded to this visible width so hanging
+# wrap lines up under the explanation text, not under the verb.
+_TRAIL_PREFIXES = {
+    "tried": "[dim]tried:[/dim]     ",
+    "rejected": "[dim]rejected:[/dim]  ",
+    "reverted": "[dim]reverted:[/dim]  ",
+    "reopened": "[dim]re-opened:[/dim] ",
+}
 
 
 # The hook-failure log helpers and the doctor check engine live in
@@ -88,13 +108,69 @@ def resolve_since(since: str) -> str:
     try:
         return parse_time_string(since)
     except ValueError as e:
-        err_console.print(f"[red]error:[/red] {e}")
+        err_console.print(f"[red]error:[/red] {_safe_markup(e)}")
         sys.exit(2)
 
 
 def fmt_ts(ts: str) -> str:
     """Trim ISO timestamp to readable form."""
     return ts[:19].replace("T", " ") if ts else "—"
+
+
+def _safe_markup(value: object) -> str:
+    """Render stored/user text as literal text inside Rich markup strings."""
+    return escape(str(value))
+
+
+def _reason_display(value: str | None) -> tuple[str, bool]:
+    """Return ``(text, recorded)`` for a stored reasoning field.
+
+    Empty or whitespace-only reasoning is a valid recorded absence — show
+    :data:`_REASON_NOT_RECORDED` rather than inventing a reason. The stored
+    JSON value is not modified here.
+    """
+    text = value or ""
+    if text.strip():
+        return text, True
+    return _REASON_NOT_RECORDED, False
+
+
+def _print_explanation(
+    body: str,
+    *,
+    left: int = 4,
+    prefix: str = "",
+    dim: bool = False,
+    out: Console | None = None,
+) -> None:
+    """Print reasoning or related explanation text with hanging wrap.
+
+    ``prefix`` is trusted Rich markup (the trail label). ``body`` is stored
+    evidence or the empty-reason label and is never parsed as markup, so
+    bracket-like input stays literal. Continuation lines align under the
+    first column of ``body``. IDs, paths and stored evidence are not
+    truncated — wrapping may fold an unbreakable token to the console width
+    but every character remains in the output.
+    """
+    target = out if out is not None else console
+    prefix_text = Text.from_markup(prefix) if prefix else Text()
+    hang = left + prefix_text.cell_len
+    available = max(1, target.width - hang)
+
+    body_text = Text(body)
+    if dim:
+        body_text.stylize("dim")
+    wrapped = body_text.wrap(target, available)
+
+    first = Text(" " * left)
+    first.append_text(prefix_text)
+    if wrapped:
+        first.append_text(wrapped[0])
+    target.print(first, overflow="ignore", crop=False, soft_wrap=True, highlight=False)
+    for line in wrapped[1:]:
+        cont = Text(" " * hang)
+        cont.append_text(line)
+        target.print(cont, overflow="ignore", crop=False, soft_wrap=True, highlight=False)
 
 
 def render_summary(rows: list[dict], since: str = "") -> None:
@@ -117,7 +193,7 @@ def render_summary(rows: list[dict], since: str = "") -> None:
         key = row.get("changeset_id") or row.get("session_id") or "_ungrouped_"
         groups[key].append(row)
 
-    period = f" since [bold]{since}[/bold]" if since else ""
+    period = f" since [bold]{_safe_markup(since)}[/bold]" if since else ""
     console.print(f"\n[bold]Changelog[/bold]{period}  [dim]({len(rows)} events, {len(groups)} group(s))[/dim]\n")
 
     for group_key, events in groups.items():
@@ -131,13 +207,13 @@ def render_summary(rows: list[dict], since: str = "") -> None:
         if group_key == "_ungrouped_":
             label = "[dim]ungrouped[/dim]"
         elif first.get("changeset_id"):
-            label = f"[bold cyan]changeset:[/bold cyan] [cyan]{group_key}[/cyan]"
+            label = f"[bold cyan]changeset:[/bold cyan] [cyan]{_safe_markup(group_key)}[/cyan]"
         else:
-            label = f"[bold]session:[/bold] [dim]{group_key[:16]}…[/dim]"
+            label = f"[bold]session:[/bold] [dim]{_safe_markup(group_key[:16])}…[/dim]"
 
-        header_parts = [label, f"[magenta]{agent}[/magenta]"]
+        header_parts = [label, f"[magenta]{_safe_markup(agent)}[/magenta]"]
         if project:
-            header_parts.append(f"[dim]{project}[/dim]")
+            header_parts.append(f"[dim]{_safe_markup(project)}[/dim]")
         header_parts.append(f"[dim]{t_from}[/dim]")
         if t_from != t_to:
             header_parts.append(f"[dim]→ {t_to}[/dim]")
@@ -149,8 +225,10 @@ def render_summary(rows: list[dict], since: str = "") -> None:
             snippet = (reasoning[:80] + "…") if len(reasoning) > 80 else reasoning
             entity  = ev.get("entity_path", "")
             change  = ev.get("change_type", "")
-            note    = f"  [dim]{snippet}[/dim]" if snippet else ""
-            console.print(f"    [dim]·[/dim] [green]{change}[/green] [bold]{entity}[/bold]{note}")
+            note    = f"  [dim]{_safe_markup(snippet)}[/dim]" if snippet else ""
+            console.print(
+                f"    [dim]·[/dim] [green]{_safe_markup(change)}[/green] [bold]{_safe_markup(entity)}[/bold]{note}"
+            )
 
         console.print()
 
@@ -190,11 +268,22 @@ def render_events(rows: list[dict], title: str = "") -> None:
 
 @click.group()
 @click.version_option(package_name="selvedge")
-def cli():
+@click.pass_context
+def cli(ctx: click.Context):
     """Selvedge — change tracking for AI-era codebases."""
     # Configure structured logging once per CLI invocation. Verbosity is
     # controlled by SELVEDGE_LOG_LEVEL (default WARNING).
     configure_logging()
+
+    # Both demo modes are disposable; export decides after option parsing
+    # whether it is a read-only drift check or a normal export.
+    if ctx.invoked_subcommand not in ("demo", "export"):
+        _start_background_tasks()
+
+
+def _start_background_tasks() -> None:
+    """Start normal CLI notices and opt-in telemetry outside disposable checks."""
+
 
     # Background PyPI version check. Fires a daemon thread that fetches
     # the latest published version into ~/.selvedge/update_check.json
@@ -241,7 +330,7 @@ def init(path):
     console.print(f"  Directory:  [dim]{selvedge_dir}[/dim]")
     console.print(f"  Database:   [dim]{db_path}[/dim]")
     console.print()
-    console.print("  [bold]Next step:[/bold] add Selvedge to your Claude Code MCP config:")
+    console.print("  [bold]Next step:[/bold] connect your agent to the local stdio MCP server:")
     console.print(
         """
   [dim]{
@@ -253,6 +342,7 @@ def init(path):
   }[/dim]
 """
     )
+    console.print("  [dim]Use your client's settings format; the JSON above is an example.[/dim]")
     console.print(
         "  Commit [bold].selvedge/[/bold] to share history with your team, "
         "or add it to .gitignore to keep it local."
@@ -351,7 +441,13 @@ def status(as_json):
 
 @cli.command()
 @click.option("--json", "as_json", is_flag=True, help="Output raw JSON")
-def doctor(as_json):
+@click.option(
+    "--agent",
+    type=click.Choice(["claude-code", "codex", "cursor", "copilot", "gemini", "windsurf"]),
+    default=None,
+    help="Also inspect this client's project hook file. Run from the project root; activation is not inferred.",
+)
+def doctor(as_json, agent):
     """Check Selvedge's ambient state and report PASS/WARN/FAIL per check.
 
     \b
@@ -362,7 +458,8 @@ def doctor(as_json):
         (FAIL if schema_migrations contains an unknown version — downgrade)
       • whether the post-commit hook is installed
       • whether the post-commit hook has been failing silently
-      • last tool_calls entry timestamp (proxy for "is the agent wired up?")
+      • last local tool activity marked successful; completion and wiring are unverified
+      • inspect the existing database without applying migrations
       • whether SELVEDGE_LOG_LEVEL is set to a recognized value
       • last backup freshness (INFO ≤7d, WARN >7d, FAIL when no backups
         exist AND the events table has ≥10k rows)
@@ -375,7 +472,7 @@ def doctor(as_json):
       0 — all PASS/INFO/WARN
       1 — any FAIL
     """
-    checks = diagnostics_mod.run_checks()
+    checks = diagnostics_mod.run_checks(agent=agent)
 
     if as_json:
         click.echo(json.dumps({"checks": checks}, indent=2))
@@ -717,11 +814,11 @@ def diff(entity_path, limit, as_json):
         return
 
     if not rows:
-        console.print(f"[yellow]No history found for '{entity_path}'[/yellow]")
+        console.print(f"[yellow]No history found for '{_safe_markup(entity_path)}'[/yellow]")
         return
 
     table = Table(
-        title=f"History: {entity_path}",
+        title=f"History: {_safe_markup(entity_path)}",
         box=box.SIMPLE_HEAD,
         show_lines=True,
         header_style="bold",
@@ -739,9 +836,9 @@ def diff(entity_path, limit, as_json):
         table.add_row(
             fmt_ts(row.get("timestamp", "")),
             change,
-            row.get("agent", "") or "—",
-            row.get("diff", "") or "—",
-            row.get("reasoning", "") or "—",
+            _safe_markup(row.get("agent", "") or "—"),
+            _safe_markup(row.get("diff", "") or "—"),
+            _safe_markup(row.get("reasoning", "") or "—"),
         )
     console.print(table)
 
@@ -750,7 +847,7 @@ def diff(entity_path, limit, as_json):
     decision = storage.get_decision_status(entity_path)
     status_styles = {"reverted": "red", "reopened": "cyan", "active": "green"}
     style = status_styles.get(decision["status"], "dim")
-    console.print(f"  [dim]Status[/dim]  [{style}]{decision['status_line']}[/{style}]\n")
+    console.print(f"  [dim]Status[/dim]  [{style}]{_safe_markup(decision['status_line'])}[/{style}]\n")
 
 
 # ---------------------------------------------------------------------------
@@ -788,44 +885,44 @@ def blame(entity_path, as_json):
         if as_json:
             click.echo(json.dumps(payload, indent=2))
         else:
-            console.print(f"[yellow]{payload['error']}[/yellow]")
+            console.print(f"[yellow]{_safe_markup(payload['error'])}[/yellow]")
         sys.exit(1)
 
     if as_json:
         click.echo(json.dumps(payload, indent=2))
         return
 
-    console.print(f"\n[bold cyan]{entity_path}[/bold cyan]")
+    console.print(f"\n[bold cyan]{_safe_markup(entity_path)}[/bold cyan]")
     console.print(f"  [dim]Changed[/dim]    {fmt_ts(row['timestamp'])}")
     console.print(f"  [dim]Type[/dim]       [green]{row['change_type']}[/green]")
 
     if row.get("entity_type"):
-        console.print(f"  [dim]Entity[/dim]     {row['entity_type']}")
+        console.print(f"  [dim]Entity[/dim]     {_safe_markup(row['entity_type'])}")
     if row.get("agent"):
-        console.print(f"  [dim]Agent[/dim]      [magenta]{row['agent']}[/magenta]")
+        console.print(f"  [dim]Agent[/dim]      [magenta]{_safe_markup(row['agent'])}[/magenta]")
     if row.get("session_id"):
-        console.print(f"  [dim]Session[/dim]    {row['session_id']}")
+        console.print(f"  [dim]Session[/dim]    {_safe_markup(row['session_id'])}")
     if row.get("git_commit"):
-        console.print(f"  [dim]Commit[/dim]     [yellow]{row['git_commit']}[/yellow]")
+        console.print(f"  [dim]Commit[/dim]     [yellow]{_safe_markup(row['git_commit'])}[/yellow]")
     if row.get("project"):
-        console.print(f"  [dim]Project[/dim]    {row['project']}")
+        console.print(f"  [dim]Project[/dim]    {_safe_markup(row['project'])}")
     if row.get("diff"):
-        console.print(f"  [dim]Diff[/dim]       {row['diff']}")
+        console.print(f"  [dim]Diff[/dim]       {_safe_markup(row['diff'])}")
     if row.get("constraint"):
-        console.print(f"  [dim]Constraint[/dim] {row['constraint']}")
+        console.print(f"  [dim]Constraint[/dim] {_safe_markup(row['constraint'])}")
     if row.get("stale_when"):
-        console.print(f"  [dim]Stale when[/dim] {row['stale_when']}")
+        console.print(f"  [dim]Stale when[/dim] {_safe_markup(row['stale_when'])}")
     if row.get("supersedes"):
-        console.print(f"  [dim]Supersedes[/dim] {row['supersedes'][:8]}")
-    if row.get("reasoning"):
-        console.print("\n  [dim]Reasoning:[/dim]")
-        console.print(f"    {row['reasoning']}")
+        console.print(f"  [dim]Supersedes[/dim] {_safe_markup(row['supersedes'][:8])}")
+    reason, recorded = _reason_display(row.get("reasoning"))
+    console.print("\n  [dim]Reasoning:[/dim]")
+    _print_explanation(reason, left=4, dim=not recorded)
 
     # Derived decision state (v0.3.9.1) — the clear current-status line.
     decision = storage.get_decision_status(entity_path)
     status_styles = {"reverted": "red", "reopened": "cyan", "active": "green"}
     style = status_styles.get(decision["status"], "dim")
-    console.print(f"\n  [dim]Status[/dim]     [{style}]{decision['status_line']}[/{style}]")
+    console.print(f"\n  [dim]Status[/dim]     [{style}]{_safe_markup(decision['status_line'])}[/{style}]")
     console.print()
 
 
@@ -940,11 +1037,11 @@ def changeset(changeset_id, list_all, project, since, as_json):
 
         for row in rows:
             table.add_row(
-                row["changeset_id"],
+                _safe_markup(row["changeset_id"]),
                 str(row["event_count"]),
                 fmt_ts(row["first_event"]),
                 fmt_ts(row["last_event"]),
-                row.get("project") or "—",
+                _safe_markup(row.get("project") or "—"),
             )
         console.print(table)
         return
@@ -960,7 +1057,7 @@ def changeset(changeset_id, list_all, project, since, as_json):
         return
 
     if len(rows) == 1 and rows[0].get("error"):
-        console.print(f"[yellow]{rows[0]['error']}[/yellow]")
+        console.print(f"[yellow]{_safe_markup(rows[0]['error'])}[/yellow]")
         return
 
     render_summary(rows)
@@ -998,6 +1095,25 @@ def search(query, limit, as_json):
 # ---------------------------------------------------------------------------
 
 
+@cli.command("ledger")
+@click.option("--entity", multiple=True, help="Exact entity or dotted subentity prefix; repeatable.")
+@click.option("--limit", default=100, type=click.IntRange(1, 1000), show_default=True)
+@click.option("--json", "as_json", is_flag=True, help="Emit the selected ledger and verification as JSON.")
+def ledger_cmd(entity: tuple[str, ...], limit: int, as_json: bool) -> None:
+    """Show recorded reasons, actors, and explicit revisions in a shared store."""
+    import sqlite3
+
+    from .ledger import read_ledger, render_ledger
+
+    try:
+        report = read_ledger(get_db_path(), list(entity), limit)
+    except (sqlite3.Error, ValueError, OSError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    console.print(json.dumps(report, indent=2) if as_json else render_ledger(report), markup=False, highlight=False, soft_wrap=True)
+    if not report["chain"]["intact"]:
+        raise click.exceptions.Exit(1)
+
+
 @cli.command("prior-attempts")
 @click.argument("entity", required=False, default="")
 @click.option(
@@ -1030,22 +1146,25 @@ def search(query, limit, as_json):
     help="Proximity window for the add→remove revert heuristic (e.g. 7d, 60m, or "
     "a plain integer of minutes).",
 )
-@click.option("--limit", "-n", default=20, show_default=True, help="Number of results")
+@click.option("--limit", "-n", default=20, type=click.IntRange(min=1), show_default=True, help="Number of results")
 @click.option("--json", "as_json", is_flag=True, help="Output raw JSON")
-def prior_attempts_cmd(entity, description, fuzzy, show_all, window, limit, as_json):
+@click.option("--json-report", is_flag=True, help="Versioned JSON report with query integrity and warnings, including no-match queries.")
+def prior_attempts_cmd(entity, description, fuzzy, show_all, window, limit, as_json, json_report):
     """Show prior change attempts on an entity, each with an inferred outcome.
 
     \b
     A thin presenter over the same store the `prior_attempts` MCP tool reads,
-    so the two surfaces can't diverge — `--json` emits the identical list the
-    tool returns. Pass an ENTITY (exact, with `.`-prefix matching) OR
+    with shared recall semantics. --json preserves the legacy row keys and
+    empty list without a chain check. --json-report opts into a versioned
+    envelope with integrity and query metadata. Pass an ENTITY (exact, with
+    `.`-prefix matching) OR
     --description for free-text mode; ENTITY wins if both are given.
     --fuzzy adds semantically similar records on top of either, clearly
     labeled (match_type="fuzzy" with a similarity score).
 
     \b
     Conservative by default: only the high-signal rows show — attempts closed
-    by an explicit revert/reject and standalone rejections (confidence
+    by an explicit revert/reject and standalone verdicts (confidence
     "exact"), plus "tried, then reverted within the window" (proximity_high).
     An empty result is the normal, good answer (exit 0) — pass --all to widen
     recall.
@@ -1057,6 +1176,8 @@ def prior_attempts_cmd(entity, description, fuzzy, show_all, window, limit, as_j
       selvedge prior-attempts users.card_token --fuzzy "tokenized payment credentials"
       selvedge prior-attempts src/auth.py::login --window 30d --json
     """
+    if as_json and json_report:
+        raise click.UsageError("--json and --json-report are mutually exclusive")
     if not entity and not description and not fuzzy:
         err_console.print(
             "[red]error:[/red] provide an ENTITY, --description, or --fuzzy"
@@ -1072,31 +1193,41 @@ def prior_attempts_cmd(entity, description, fuzzy, show_all, window, limit, as_j
     min_confidence = "proximity_low" if show_all else "proximity_high"
 
     storage = get_storage()
-    # Record on the same coverage counter as the MCP tool so `selvedge stats`
-    # reflects both surfaces. A prior_attempts lookup also counts as active-use
-    # of the entity for the stale-decisions weighting.
+    try:
+        if json_report:
+            report = prior_attempts_report(
+                storage, entity_path=entity, description=description, fuzzy=fuzzy,
+                min_confidence=min_confidence, window_minutes=window_minutes, limit=limit,
+            )
+            rows, notices = report["attempts"], report["warnings"]
+        else:
+            rows, notices = prior_attempts_payload(
+                storage, entity_path=entity, description=description, fuzzy=fuzzy,
+                min_confidence=min_confidence, window_minutes=window_minutes, limit=limit,
+            )
+    except Exception:
+        storage.record_tool_call(
+            "prior_attempts", entity_path=entity, agent="cli",
+            success=False, error_msg="lookup_failed",
+        )
+        raise
+    # Keep the same coverage counter as MCP, but acknowledge only a completed
+    # lookup (a valid empty result counts). Argument errors exit before opening
+    # the store; neither those nor lookup failures can satisfy the pre-edit hook.
     storage.record_tool_call("prior_attempts", entity_path=entity, agent="cli")
-    # Shared with the MCP tool so `--json` really does emit "the identical
-    # list the tool returns", as this command's help has always claimed.
-    rows, notices = prior_attempts_payload(
-        storage,
-        entity_path=entity,
-        description=description,
-        fuzzy=fuzzy,
-        min_confidence=min_confidence,
-        window_minutes=window_minutes,
-        limit=limit,
-    )
     for notice in notices:
         from rich.markup import escape
 
         # escape(): the hint contains "[semantic]", which Rich would
         # otherwise swallow as a markup tag.
-        err_console.print(f"[yellow]fuzzy unavailable:[/yellow] {escape(notice)}")
-        err_console.print("[dim]falling back to substring matching[/dim]")
+        if notice.startswith("fuzzy matching unavailable"):
+            err_console.print(f"[yellow]fuzzy unavailable:[/yellow] {escape(notice)}")
+            err_console.print("[dim]falling back to substring matching[/dim]")
+        else:
+            err_console.print(escape(notice), style="yellow")
 
-    if as_json:
-        click.echo(json.dumps(rows, indent=2))
+    if as_json or json_report:
+        click.echo(json.dumps(report if json_report else rows, indent=2))
         return
 
     # The note row carries no attempt of its own — it's already on stderr.
@@ -1104,7 +1235,7 @@ def prior_attempts_cmd(entity, description, fuzzy, show_all, window, limit, as_j
 
     if not rows:
         target = entity or f'"{description or fuzzy}"'
-        console.print(f"[green]No prior attempts found for {target}.[/green]")
+        console.print(f"[green]No prior attempts found for {_safe_markup(target)}.[/green]")
         if not show_all:
             console.print(
                 "[dim]Nothing clearly tried-and-reverted — pass [bold]--all[/bold] "
@@ -1113,7 +1244,7 @@ def prior_attempts_cmd(entity, description, fuzzy, show_all, window, limit, as_j
         return  # empty is the normal, good answer — exit 0
 
     label = entity or f'"{description or fuzzy}"'
-    console.print(f"\n[bold]Prior attempts[/bold]  [dim]{label}[/dim]\n")
+    console.print(f"\n[bold]Prior attempts[/bold]  [dim]{_safe_markup(label)}[/dim]\n")
     outcome_styles = {
         "reverted": "red",
         "rejected": "red",
@@ -1131,31 +1262,48 @@ def prior_attempts_cmd(entity, description, fuzzy, show_all, window, limit, as_j
         )
         console.print(
             f"  [dim]{fmt_ts(r.get('timestamp', ''))}[/dim]  "
-            f"[cyan]{r.get('entity_path', '')}[/cyan]  "
-            f"[green]{r.get('change_type', '')}[/green]  "
+            f"[cyan]{_safe_markup(r.get('entity_path', ''))}[/cyan]  "
+            f"[green]{_safe_markup(r.get('change_type', ''))}[/green]  "
             f"[{outcome_style}]{outcome}[/{outcome_style}]  "
             f"[dim]({confidence})[/dim]{fuzzy_tag}"
         )
         # The trail, one line per step: tried → reverted → re-opened. A
-        # standalone rejection was never tried — its whole point is "decided
-        # against WITHOUT writing the change" — so its reasoning gets the
-        # "rejected:" label, not "tried:".
-        is_rejection = r.get("change_type") == "reject"
-        if r.get("reasoning"):
-            if is_rejection:
-                console.print(f"    [dim]rejected:[/dim]  {r['reasoning']}")
-            else:
-                console.print(f"    [dim]tried:[/dim]     {r['reasoning']}")
-        if (
-            outcome in ("reverted", "reopened")
-            and r.get("outcome_reasoning")
-            # A standalone rejection's outcome_reasoning IS its own
+        # standalone verdict carries its own rationale: label it rejected
+        # or reverted without inventing an earlier locally recorded attempt.
+        # Empty recorded reasoning is valid;
+        # show the stand-in rather than omitting the step.
+        standalone_verdict = r.get("change_type") in ("reject", "revert")
+        reason, recorded = _reason_display(r.get("reasoning"))
+        verb = {"reject": "rejected", "revert": "reverted"}.get(
+            r.get("change_type", ""), "tried"
+        )
+        _print_explanation(
+            reason, left=4, prefix=_TRAIL_PREFIXES[verb], dim=not recorded
+        )
+        if outcome in ("reverted", "reopened") and not (
+            # A standalone verdict's outcome_reasoning IS its own
             # reasoning — already printed above, don't repeat it.
-            and r.get("outcome_reasoning") != r.get("reasoning")
+            standalone_verdict and r.get("outcome_reasoning") == r.get("reasoning")
         ):
-            console.print(f"    [dim]reverted:[/dim]  {r['outcome_reasoning']}")
-        if outcome == "reopened" and r.get("supersede_reasoning"):
-            console.print(f"    [dim]re-opened:[/dim] {r['supersede_reasoning']}")
+            reverted_text, reverted_recorded = _reason_display(
+                r.get("outcome_reasoning")
+            )
+            _print_explanation(
+                reverted_text,
+                left=4,
+                prefix=_TRAIL_PREFIXES["reverted"],
+                dim=not reverted_recorded,
+            )
+        if outcome == "reopened":
+            reopened_text, reopened_recorded = _reason_display(
+                r.get("supersede_reasoning")
+            )
+            _print_explanation(
+                reopened_text,
+                left=4,
+                prefix=_TRAIL_PREFIXES["reopened"],
+                dim=not reopened_recorded,
+            )
         console.print()
 
     # One clear current-status line per distinct entity in the result set.
@@ -1166,8 +1314,8 @@ def prior_attempts_cmd(entity, description, fuzzy, show_all, window, limit, as_j
             continue
         style = status_styles.get(status, "dim")
         console.print(
-            f"  [bold]current status[/bold]  [cyan]{path}[/cyan]  "
-            f"[{style}]{status}[/{style}]"
+            f"  [bold]current status[/bold]  [cyan]{_safe_markup(path)}[/cyan]  "
+            f"[{style}]{_safe_markup(status)}[/{style}]"
         )
     console.print()
 
@@ -1556,7 +1704,7 @@ def log(entity_path, change_type, diff_text, reasoning, entity_type, agent, comm
         normalized_revisit = normalize_revisit_after(revisit_after)
         normalized_expires = validate_expires_when(expires_when)
     except ValueError as e:
-        err_console.print(f"[red]error:[/red] {e}")
+        err_console.print(f"[red]error:[/red] {_safe_markup(e)}")
         sys.exit(2)
 
     # Size bounds + secret-shape check, shared with the MCP write path so
@@ -1625,25 +1773,28 @@ def log(entity_path, change_type, diff_text, reasoning, entity_type, agent, comm
             )
             stored = storage.log_event(event)
     except ValueError as e:
-        err_console.print(f"[red]error:[/red] {e}")
+        err_console.print(f"[red]error:[/red] {_safe_markup(e)}")
         sys.exit(2)
 
-    suffix = f"  [dim]changeset:{stored.changeset_id}[/dim]" if stored.changeset_id else ""
+    # Entity paths, changeset ids and prior event ids can contain user data. The
+    # event is already stored here, so a MarkupError on the success line would
+    # exit nonzero after a committed write and invite a duplicate retry.
+    suffix = f"  [dim]changeset:{_safe_markup(stored.changeset_id)}[/dim]" if stored.changeset_id else ""
     if rename_from:
         console.print(
-            f"[green]✓[/green] Renamed [bold]{rename_from}[/bold] → "
-            f"[bold]{stored.entity_path}[/bold]  [dim]{stored.id[:8]}[/dim]{suffix}"
+            f"[green]✓[/green] Renamed [bold]{_safe_markup(rename_from)}[/bold] → "
+            f"[bold]{_safe_markup(stored.entity_path)}[/bold]  [dim]{_safe_markup(stored.id[:8])}[/dim]{suffix}"
         )
     elif change_type == "supersede":
         console.print(
-            f"[green]✓[/green] Superseded [dim]{stored.supersedes[:8]}[/dim] on "
-            f"[bold]{stored.entity_path}[/bold] — decision re-opened  "
-            f"[dim]{stored.id[:8]}[/dim]{suffix}"
+            f"[green]✓[/green] Superseded [dim]{_safe_markup(stored.supersedes[:8])}[/dim] on "
+            f"[bold]{_safe_markup(stored.entity_path)}[/bold] — decision re-opened  "
+            f"[dim]{_safe_markup(stored.id[:8])}[/dim]{suffix}"
         )
     else:
         console.print(
-            f"[green]✓[/green] Logged [bold]{stored.entity_path}[/bold] ({change_type})  "
-            f"[dim]{stored.id[:8]}[/dim]{suffix}"
+            f"[green]✓[/green] Logged [bold]{_safe_markup(stored.entity_path)}[/bold] ({_safe_markup(change_type)})  "
+            f"[dim]{_safe_markup(stored.id[:8])}[/dim]{suffix}"
         )
 
     # Surface reasoning-quality + entity-path-shape + revisit-date warnings so
@@ -1659,7 +1810,7 @@ def log(entity_path, change_type, diff_text, reasoning, entity_type, agent, comm
         stored.change_type, stored.stale_when, stored.expires_when
     )
     for warning in warnings:
-        err_console.print(f"[yellow]warning:[/yellow] {warning}")
+        err_console.print(f"[yellow]warning:[/yellow] {_safe_markup(warning)}")
 
 
 # ---------------------------------------------------------------------------
@@ -1798,10 +1949,11 @@ def supersede_cmd(entity_path, reasoning, diff_text, constraint, stale_when, exp
         return
 
     console.print(
-        f"[green]✓[/green] Superseded [dim]{stored.supersedes[:8]}[/dim] on "
-        f"[bold]{stored.entity_path}[/bold]  [dim]{stored.id[:8]}[/dim]"
+        f"[green]✓[/green] Superseded [dim]{_safe_markup(stored.supersedes[:8])}[/dim] on "
+        f"[bold]{_safe_markup(stored.entity_path)}[/bold]  "
+        f"[dim]{_safe_markup(stored.id[:8])}[/dim]"
     )
-    console.print(f"  [dim]Status[/dim]  [green]{decision['status_line']}[/green]")
+    console.print(f"  [dim]Status[/dim]  [green]{_safe_markup(decision['status_line'])}[/green]")
 
     for warning in [*limit_warnings, *check_reasoning_quality(reasoning)]:
         err_console.print(f"[yellow]warning:[/yellow] {warning}")
@@ -2037,6 +2189,72 @@ def backfill_commit(commit_hash, window, quiet):
 # ---------------------------------------------------------------------------
 
 
+def _read_export_history(since: str, entity: str, project: str, limit: int) -> list[dict]:
+    """Read export filters without creating a store or running migrations."""
+    import sqlite3
+
+    from .storage import _coalesce_event_nullables, _escape_like, canonicalize_entity_path
+
+    clauses = ["1=1"]
+    params: list = []
+    if since:
+        clauses.append("timestamp >= ?")
+        params.append(since)
+    if entity:
+        canonical = canonicalize_entity_path(entity)
+        clauses.append("(entity_path = ? OR entity_path LIKE ? ESCAPE '\\')")
+        params.extend([canonical, f"{_escape_like(canonical)}.%"])
+    if project:
+        clauses.append("project = ?")
+        params.append(project)
+    params.append(limit)
+    path = get_db_path(read_only=True)
+    conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        rows = conn.execute(
+            f"SELECT * FROM events WHERE {' AND '.join(clauses)} ORDER BY timestamp DESC LIMIT ?",
+            params,
+        ).fetchall()
+        return [_coalesce_event_nullables(dict(row)) for row in rows]
+    finally:
+        conn.close()
+
+
+def _check_markdown_export(output: str, content: str) -> None:
+    """Compare UTF-8 bytes and print a literal unified diff without writing."""
+    import difflib
+    import io
+
+    target = Path(output)
+    try:
+        actual = target.read_bytes()
+    except FileNotFoundError:
+        actual = b""
+        missing = True
+    else:
+        missing = False
+    if not missing and actual == content.encode("utf-8"):
+        return
+    previous = actual.decode("utf-8")
+    console.print(
+        Text(f"{output}: {'missing' if missing else 'out of date'}. "
+             "Regenerate with the same export command without --check."),
+        soft_wrap=True,
+    )
+    for line in difflib.unified_diff(
+        # Unified diffs use LF boundaries; a bare CR or form feed is content.
+        io.StringIO(previous, newline="\n").readlines(),
+        io.StringIO(content, newline="\n").readlines(),
+        fromfile="/dev/null" if missing else output, tofile=f"{output} (generated)",
+    ):
+        click.echo(line, nl=False)
+        if not line.endswith("\n"):
+            click.echo("\n\\ No newline at end of file")
+    raise click.exceptions.Exit(1)
+
+
 @cli.command()
 @click.option("--format", "fmt",
               type=click.Choice(["json", "csv", "agent-trace", "markdown"]), default="json",
@@ -2051,7 +2269,9 @@ def backfill_commit(commit_hash, window, quiet):
               help="agent-trace only: merge events sharing a session_id into one record")
 @click.option("--output", "-o", default="-",
               help="Output file path (default: stdout)")
-def export(fmt, since, entity, project, limit, ndjson, collapse, output):
+@click.option("--check", is_flag=True,
+              help="Markdown file only: fail with a diff if the digest is missing or stale; do not write it")
+def export(fmt, since, entity, project, limit, ndjson, collapse, output, check):
     """Export change history to JSON, CSV, Markdown, or Agent Trace.
 
     \b
@@ -2060,6 +2280,7 @@ def export(fmt, since, entity, project, limit, ndjson, collapse, output):
       selvedge export --format csv -o out.csv   # CSV file
       selvedge export --since 30d --entity users
       selvedge export --format markdown -o DECISIONS.md
+      selvedge export --format markdown -o DECISIONS.md --check
       selvedge export --format agent-trace -o trace.json
       selvedge export --format agent-trace --ndjson -o trace.ndjson
       selvedge export --format agent-trace --collapse-by-session -o trace.json
@@ -2069,7 +2290,10 @@ def export(fmt, since, entity, project, limit, ndjson, collapse, output):
     grouped by entity, with reverted decisions first. Commit it next to
     `.selvedge/` so the captured reasoning is reviewable in a diff — a
     binary store is not. Regenerating with no new events produces a
-    zero-line diff.
+    zero-line diff. --check requires --format markdown and an explicit output
+    file. It exits 0 silently for identical bytes, 1 for drift or read errors,
+    and 2 for invalid arguments. It does not initialize or migrate the store,
+    update the digest, or start background update/telemetry checks.
 
     \b
     The agent-trace format emits Agent Trace v0.1.0 records
@@ -2081,15 +2305,34 @@ def export(fmt, since, entity, project, limit, ndjson, collapse, output):
     """
     import csv as csv_mod
     import io
+    import sqlite3
 
-    resolved_since = resolve_since(since)
+    if check and (fmt != "markdown" or output in ("", "-")):
+        raise click.UsageError("--check requires --format markdown and an explicit --output file.")
+    if not check:
+        _start_background_tasks()
+
+    if check:
+        try:
+            resolved_since = parse_time_string(since) if since else ""
+        except ValueError as exc:
+            raise click.BadParameter(str(exc), param_hint="--since") from exc
+    else:
+        resolved_since = resolve_since(since)
     effective_limit = limit if limit > 0 else 1_000_000
-    rows = get_storage().get_history(
-        since=resolved_since,
-        entity_path=entity,
-        project=project,
-        limit=effective_limit,
-    )
+    if check:
+        try:
+            rows = _read_export_history(resolved_since, entity, project, effective_limit)
+        except (OSError, sqlite3.Error) as exc:
+            err_console.print(Text(f"Cannot read decision history: {exc}. Check SELVEDGE_DB and initialize or upgrade the store before checking."), soft_wrap=True)
+            raise click.exceptions.Exit(1) from exc
+    else:
+        rows = get_storage().get_history(
+            since=resolved_since,
+            entity_path=entity,
+            project=project,
+            limit=effective_limit,
+        )
 
     if fmt == "agent-trace":
         from .exporters.agent_trace import (
@@ -2118,10 +2361,19 @@ def export(fmt, since, entity, project, limit, ndjson, collapse, output):
             writer.writerows(rows)
         content = buf.getvalue()
 
-    if output == "-":
+    if check:
+        try:
+            _check_markdown_export(output, content)
+        except (OSError, UnicodeError) as exc:
+            err_console.print(Text(f"Cannot check {output}: {exc}. Ensure the digest is a readable UTF-8 file."), soft_wrap=True)
+            raise click.exceptions.Exit(1) from exc
+    elif output == "-":
         click.echo(content)
     else:
-        Path(output).write_text(content)
+        if fmt == "markdown":
+            Path(output).write_text(content, encoding="utf-8", newline="")
+        else:
+            Path(output).write_text(content)
         console.print(
             f"[green]✓[/green] Exported [bold]{len(rows)}[/bold] events "
             f"→ [dim]{output}[/dim]"
@@ -2268,26 +2520,37 @@ def import_migrations(path, fmt, from_git, since, project, dry_run, as_json):
         sys.exit(2)
 
     if fmt == "agent-trace":
-        from .exporters.agent_trace import load_trace_records, trace_record_to_events
+        from .exporters.agent_trace import (
+            AgentTraceLinkError,
+            load_trace_records,
+            trace_records_to_events,
+        )
         from .models import ChangeEvent
 
-        records = load_trace_records(target.read_text())
         events = []
         seen_ids: set[str] = set()
-        for record in records:
-            for event_dict in trace_record_to_events(record):
-                try:
-                    event = ChangeEvent(**event_dict)
-                except (ValueError, TypeError):
-                    continue
-                # Dedupe within the batch so a re-derived id can't abort the
-                # single-transaction insert on a PRIMARY KEY collision.
-                if event.id in seen_ids:
-                    continue
-                seen_ids.add(event.id)
-                if project:
-                    event.project = project
-                events.append(event)
+        try:
+            records = load_trace_records(target.read_text())
+            event_dicts = trace_records_to_events(records)
+        except AgentTraceLinkError as exc:
+            err_console.print(f"error: {exc}", markup=False, highlight=False, emoji=False, soft_wrap=True)
+            sys.exit(2)
+        except (ValueError, TypeError):
+            err_console.print("[red]error:[/red] invalid or unresolved Agent Trace supersession; import a complete, unambiguous trace")
+            sys.exit(2)
+        for event_dict in event_dicts:
+            try:
+                event = ChangeEvent(**event_dict)
+            except (ValueError, TypeError):
+                continue
+            # Dedupe within the batch so a re-derived id can't abort the
+            # single-transaction insert on a PRIMARY KEY collision.
+            if event.id in seen_ids:
+                continue
+            seen_ids.add(event.id)
+            if project:
+                event.project = project
+            events.append(event)
     else:
         from .importers import import_path
 
@@ -2320,7 +2583,15 @@ def import_migrations(path, fmt, from_git, since, project, dry_run, as_json):
     # Single transaction — orders of magnitude faster than one INSERT per
     # event for large Alembic histories, and the import is atomic.
     storage = get_storage()
-    storage.log_event_batch(events)
+    if fmt == "agent-trace":
+        explicit_paths = {event.entity_path for event in events if event.supersedes}
+        try:
+            storage.log_event_batch(events, require_disjoint_paths=explicit_paths)
+        except ValueError:
+            err_console.print("[red]error:[/red] receiver has overlapping explicit decision history; use a fresh receiver trail")
+            sys.exit(2)
+    else:
+        storage.log_event_batch(events)
 
     console.print(
         f"[green]✓[/green] Imported [bold]{len(events)}[/bold] events from "
@@ -2352,32 +2623,20 @@ def _diagnose_empty_state(storage: SelvedgeStorage) -> list[str]:
         wiring instead of guessing.
 
     The returned list is rendered one item per line by ``status``.
-    Reused by ``doctor`` so both commands give consistent advice.
     """
     from datetime import datetime, timezone
 
-    from .setup import detect_agents
+    from .setup import detect_agents, has_mcp_entry
 
     try:
         agents = detect_agents(project=Path.cwd())
     except OSError:
         agents = []
 
-    # Find any detected agent whose config file actually contains a
-    # ``selvedge`` mcpServers entry. Skip agents without a config_path
-    # (Copilot doesn't have a JSON registry).
+    # Check each agent's native JSON or TOML registry.
     installed_in: list[Path] = []
     for agent in agents:
-        if agent.config_path is None or not agent.config_path.exists():
-            continue
-        try:
-            data = json.loads(agent.config_path.read_text() or "{}")
-        except (json.JSONDecodeError, OSError):
-            continue
-        if not isinstance(data, dict):
-            continue
-        servers = data.get("mcpServers")
-        if isinstance(servers, dict) and "selvedge" in servers:
+        if agent.config_path is not None and has_mcp_entry(agent):
             installed_in.append(agent.config_path)
 
     if installed_in:
@@ -2416,6 +2675,11 @@ def _diagnose_empty_state(storage: SelvedgeStorage) -> list[str]:
 
 @cli.command("setup")
 @click.option(
+    "--agent", "selected_agents", multiple=True,
+    type=click.Choice(["codex", "claude-code", "cursor", "copilot", "gemini", "windsurf"]),
+    help="Configure only this agent, even if not detected. Repeat to configure several.",
+)
+@click.option(
     "--path",
     "-p",
     default=".",
@@ -2445,7 +2709,7 @@ def _diagnose_empty_state(storage: SelvedgeStorage) -> list[str]:
 @click.option(
     "--skip-init",
     is_flag=True,
-    help="Don't run `selvedge init` — useful when the project already has a .selvedge/.",
+    help="Don't run `selvedge init` — useful when the project already has a database.",
 )
 @click.option(
     "--skip-hook",
@@ -2455,22 +2719,19 @@ def _diagnose_empty_state(storage: SelvedgeStorage) -> list[str]:
 @click.option(
     "--skip-enforcement-hook",
     is_flag=True,
-    help="Don't install the Claude Code PreToolUse enforcement hook "
-    "(.claude/settings.json).",
+    help="Don't install agent lifecycle hooks (MCP and instructions still install).",
 )
-def setup(path, non_interactive, assume_yes, force, skip_init, skip_hook, skip_enforcement_hook):
+def setup(path, non_interactive, assume_yes, force, skip_init, skip_hook, skip_enforcement_hook, selected_agents):
     """Interactive first-run wizard — wires Selvedge into your AI tools.
 
     \b
-    Detects which AI tools you have installed (Claude Code, Cursor,
-    GitHub Copilot), offers to:
+    Detects supported clients, or use --agent CLIENT (repeatable) to
+    select one of the presets listed in --help:
       • install Selvedge's MCP entry into each tool's config
-      • drop the canonical agent-instructions block into CLAUDE.md /
-        .cursorrules / copilot-instructions.md
-      • install the PreToolUse enforcement hook into the project's
-        .claude/settings.json (Claude Code only) — blocks schema/migration
-        edits until prior_attempts has been checked this session
-      • run `selvedge init` if .selvedge/ doesn't exist
+      • add the canonical instruction block to the client's project rules
+      • install native lifecycle hooks for selected clients — checks watched
+        schema/migration edits against recorded prior decisions
+      • run `selvedge init` if the project database doesn't exist
       • install the post-commit hook for git_commit backfill
 
     \b
@@ -2495,6 +2756,8 @@ def setup(path, non_interactive, assume_yes, force, skip_init, skip_hook, skip_e
             confirm: Callable[[str, bool], bool] | None = lambda *_: True  # noqa: E731
         else:
             confirm = lambda *_: False  # noqa: E731
+    elif assume_yes:
+        confirm = lambda *_: True  # noqa: E731
     else:
         confirm = None  # use the default click.confirm
 
@@ -2505,12 +2768,65 @@ def setup(path, non_interactive, assume_yes, force, skip_init, skip_hook, skip_e
         install_hook=not skip_hook,
         init_project_dir=not skip_init,
         install_enforcement_hook=not skip_enforcement_hook,
+        selected_agents=selected_agents,
         confirm=confirm,
     )
 
     _render_wizard_summary(outcome)
     if outcome.exit_code:
         sys.exit(outcome.exit_code)
+    if any(step.status in ("ok", "noop") for step in outcome.steps):
+        console.print("\nRestart your agent in this project and approve the Selvedge MCP server if prompted.")
+        console.print('[dim]Then ask: "Use Selvedge to record a rejected approach and look it up with prior_attempts."[/dim]')
+
+
+@cli.command("demo")
+@click.option("--json", "json_output", is_flag=True, help="Emit the demo result as JSON.")
+@click.option("--mcp", "use_mcp", is_flag=True, help="Save and retrieve through two local stdio MCP server processes.")
+def demo(json_output: bool, use_mcp: bool) -> None:
+    """Try a saved decision across two sessions in a temporary database.
+
+    No setup or agent needed. Your project, configuration and real database
+    are untouched. The temporary database is removed after the demo.
+    Use --mcp to check this installation's server over stdio after a restart;
+    this does not verify your client's configuration, activation or hooks.
+    """
+    if use_mcp:
+        from .mcp_demo import MCPDemoError, run_mcp_demo
+
+        try:
+            result = run_mcp_demo()
+        except MCPDemoError as error:
+            if json_output:
+                console.print_json(data={"status": "error", "transport": "stdio", "error": str(error)})
+            else:
+                err_console.print(str(error), markup=False, highlight=False)
+            raise click.exceptions.Exit(1) from None
+        if json_output:
+            console.print_json(data=result)
+            return
+        console.print("\n[bold]One decision. Two local MCP server processes.[/bold]\n")
+        console.print(f"Saved and retrieved the same record: {result['event_id']}", markup=False)
+        console.print(result["reasoning"], markup=False)
+        console.print("[green]PASS[/green] · rejected · confidence: exact")
+        console.print("Temporary database removed. Client configuration, activation and hooks remain unverified.")
+        return
+
+    from .demo import run_demo
+
+    result = run_demo()
+    if json_output:
+        console.print_json(data=result)
+        return
+    console.print("\n[bold]One decision. Two sessions.[/bold]\n")
+    console.print("[bold]Session 1 · your agent saves a rejected approach[/bold]")
+    console.print(result["reasoning"])
+    console.print("\n[bold]Session 2 · a fresh connection asks prior_attempts[/bold]")
+    console.print(f"[green]{result['outcome']}[/green] · confidence: {result['confidence']}")
+    console.print(f"Revisit when: {result['stale_when']}")
+    console.print("\n[dim]Demo complete. Temporary database removed; your project is untouched.[/dim]")
+    console.print("\nTry it in your repo: [bold]selvedge setup[/bold]")
+    console.print("[dim]Use a setup preset or connect any compatible stdio MCP client.[/dim]")
 
 
 def _render_wizard_summary(outcome) -> None:
@@ -2565,7 +2881,7 @@ def _render_wizard_summary(outcome) -> None:
     type=click.Choice(["block", "skill"]),
     default="block",
     help=(
-        "Output shape: 'block' (CLAUDE.md-ready, sentinel-bracketed) or "
+        "Output shape: 'block' (project instructions, sentinel-bracketed) or "
         "'skill' (a plugin SKILL.md with frontmatter). Default: block."
     ),
 )
@@ -2586,7 +2902,7 @@ def prompt_cmd(fmt, install_path, no_backup):
 
     \b
     With no flags, prints the block to stdout — pipe-friendly:
-      selvedge prompt | tee -a CLAUDE.md
+      selvedge prompt
 
     \b
     With --install <file>, idempotently writes the block to <file>:
@@ -2609,8 +2925,8 @@ def prompt_cmd(fmt, install_path, no_backup):
     \b
     Examples:
       selvedge prompt
-      selvedge prompt --install CLAUDE.md
-      selvedge prompt --install .cursorrules --no-backup
+      selvedge prompt --install path/to/agent-instructions.md
+      selvedge prompt --install path/to/agent-instructions.md --no-backup
       selvedge prompt --format skill
     """
     from .prompt import PROMPT_BLOCK, install_to_file, render_block, render_skill

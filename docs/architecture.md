@@ -5,9 +5,77 @@
 
 ---
 
+## Current release and next work
+
+**Updated November 1, 2026, for v0.3.18.** The
+[CHANGELOG](../CHANGELOG.md) records delivered behavior; the phase numbers below
+identify design work, not a release schedule. Earlier assignments of Phases
+2.18–2.24 to v0.3.12–v0.3.18 are retired. Unfinished phases have no assigned
+release; the v0.4.x sections are proposed breaking-change groupings, not dates
+or promises. The current sequence below supersedes older MCP-first and
+hosted-platform assumptions; historical design notes remain for context.
+
+| Release | Delivered |
+| --- | --- |
+| v0.3.12 | Explicit setup for six clients, corrected MCP configuration and a disposable decision-memory demo. |
+| v0.3.13 | Stale-decision and startup-summary corrections; explicit supersession remains the way to reopen a decision. |
+| v0.3.14 | MCP query-window parity, including an explicit seven-day `prior_attempts` window. |
+| v0.3.15 | Five additional native hook adapters, preserving setup merges and the published 48-trial synthetic pilot. |
+| v0.3.16 | Read-only agent/session ledger, optional trusted-base PR review Action, project hook diagnostics and the published 24-trial injection pilot. |
+| v0.3.17 | MCP save/restart/retrieve demo, Markdown digest drift checks, clearer rejection labels and literal CLI output; includes the published 18-attempt synthetic coding pilot. |
+| v0.3.18 | Compact decision-first GitHub review context, quiet healthy no-match runs and a core isolation regression check. |
+
+The current core uses SQLite and **eight MCP tools**. `summary` is a library
+helper, not a ninth tool. The ledger's actor labels are self-reported; chain
+verification does not authenticate them. The review Action is opt-in and uses
+publication-approved base history. Neither an authenticated remote service nor
+cross-repo queries ship in v0.3.17. See [review context](review-context.md).
+
+**v0.3.18 scope:** compact review presentation,
+quiet GitHub reporting when there is no matching history, the standing
+lightweight standard and core isolation checks. Native GitHub validation, human usefulness evidence and an editor
+integration remain future work.
+
+**Next work:** keep a small local core shared by the Python library, CLI, MCP
+and optional integrations (Phase 2.25); improve proposed-change review on GitHub
+first (Phase 2.26); then bring the same useful context into one editor
+(Phase 2.27). MCP is one route to the core, not a prerequisite for using it.
+The current package still installs MCP dependencies; making those optional
+requires a separate compatibility assessment. These phases add no release dates
+or promise of new commands.
+
+Validate the workflow and its cost before expanding it. Native lifecycle
+validation (2.23) and broader evaluation (2.24) remain open. Remote access becomes
+implementation work only when an actual sharing need cannot be served by the
+local workflow. Its design must then settle transport, actor identity, project
+permissions and concurrent storage. It is not a prerequisite for GitHub review
+or the first editor, and does not make a hosted account the default.
+
+**Still open:** Git Notes import and provenance work (2.18), opt-in local
+cross-repo reads (2.19/2.20), conditional salvage (2.21), and reporting commands
+(2.22). The v0.3.16 ledger and Action address part of the review workflow; they
+do not implement `audit`, `digest` or `pr-comment`. Standards participation
+remains a separate follow-up after the review workflow, with no version assigned.
+
+The pilots are evidence about small synthetic tasks. The
+[48-trial pilot](../bench/decision_memory/results/2026-09-25/) tied Selvedge,
+decision-file and inline-fact conditions; the
+[24-trial pilot](../bench/decision_memory/results/2026-10-01/) observed 4/6
+eligible rejected-path repeats without memory and 0/6 with injected records.
+The [18-attempt coding pilot](../bench/coding_memory/results/2026-10-10/README.md)
+tied at 6/6 for no memory, maintained Markdown and Selvedge-injected history.
+It used three author-written function tasks with two draws per task and arm,
+not 18 independent projects; there were no no-memory failures to reduce.
+None establishes general coding performance, native hook delivery or superiority
+over maintained files. The remaining evaluation gates are in Phase 2.24.
+
+---
+
 ## What this is
 
-Selvedge is an open-source MCP server that AI coding agents call as they work to log structured change events. It answers questions like:
+Selvedge is an open-source local decision store for developers and compatible
+agents. Its Python library, CLI and MCP interface share recorded reasons,
+rejected approaches and entity history. It answers questions like:
 
 - "When was `users.stripe_customer_id` added and why?"
 - "What changed in the auth module in the last 30 days?"
@@ -15,12 +83,20 @@ Selvedge is an open-source MCP server that AI coding agents call as they work to
 
 The core insight: with human-written code, intent leaked into commit messages and PR descriptions. With AI-written code, intent lives in a prompt that evaporates when the session ends. Selvedge captures it before it's gone.
 
-**Positioning:** "What pandas is to data manipulation, Selvedge is to codebase change tracking." Open source core, hosted platform as the business model.
+**Direction:** a lightweight, useful local core that fits existing developer
+workflows. GitHub change review comes first, followed by one editor using the
+same core. The earlier pandas analogy and hosted-platform destination are
+historical positioning, not implementation requirements. DuckDB's simple local
+use and optional extensions are a design reference for the
+[lightweight standard](engineering-standards.md#lightweight-and-powerful), not
+a claim of equivalent features, performance or certification.
 
 ---
 
 ## Product values
 
+These values apply across design, code, documentation, the website, reviews,
+tests and releases; follow the [engineering standards](engineering-standards.md).
 Three values gate every phase addition. New bullets in the phase plan
 must defensibly serve at least one of these; bullets that serve none
 of them are deferred to the "Future work" appendix.
@@ -28,8 +104,8 @@ of them are deferred to the "Future work" appendix.
 **Easy to use** — minimal install friction (one-command setup,
 doctor-driven self-diagnosis), conventions over configuration
 (sensible defaults, no required flags for happy-path use),
-discoverable inside the developer's existing tooling (MCP-first,
-IDE-discoverable). The user shouldn't have to learn Selvedge before
+discoverable inside the developer's existing tooling through the library, CLI,
+MCP or an optional integration. The user shouldn't have to learn Selvedge before
 Selvedge becomes useful.
 
 **Robust** — data integrity over feature breadth (the events table
@@ -41,8 +117,10 @@ product is decoration.
 
 **Dev focused** — built for developers in their existing toolchain,
 not enterprise procurement. CLI + MCP + git hooks. No SSO,
-no dashboards-as-the-product, no cloud tier as a paywall, no
-phone-home telemetry. MIT-licensed end to end. The buyer-of-record
+no dashboards-as-the-product, no cloud tier as a paywall, and no
+telemetry unless the user opts in. The interactive CLI may make a
+bounded PyPI version check, documented in `SECURITY.md`. MIT-licensed end to
+end. The buyer-of-record
 is a developer; if the feature would only be discovered through a
 procurement deck, it doesn't belong in v0.x.
 
@@ -53,6 +131,15 @@ additions; "nice to have" is not a value. When a feature serves
 only justification is competitive parity, name the competitive risk
 explicitly in the bullet and cross-link to the "Competitive narrative
 drift" cross-cutting entry.
+
+**Does this make Selvedge more useful without making everyone’s experience heavier?**
+Apply this standing question to product and engineering decisions. For substantial
+changes, name the user task, the benefit over the existing workflow and the added
+default versus optional cost. Measure the affected costs, keep output and
+background work bounded, and avoid making people who do not use an integration
+pay its setup or service cost. The [engineering standard](engineering-standards.md#lightweight-and-powerful)
+defines the evidence expected; routine prose corrections need no new measurement
+exercise.
 
 ---
 
@@ -66,7 +153,7 @@ selvedge/
 │   ├── config.py         DB path resolution (env → walk-up → ~/.selvedge)
 │   ├── storage.py        SelvedgeStorage — SQLite CRUD layer + entity-path canonicalization
 │   ├── aggregates.py     summary() — schema-versioned digest library (no LLM, no tool)
-│   ├── server.py         FastMCP server — 7 tools exposed to AI agents
+│   ├── server.py         FastMCP server — 8 tools exposed to AI agents
 │   ├── importers.py      Migration file parsers — SQL DDL + Alembic
 │   └── cli.py            Click + Rich CLI — init, status, diff, blame, history, search, log, migrate-paths, import, export, install-hook
 ├── scripts/
@@ -108,10 +195,10 @@ The central entity. Every recorded change is one row in the `events` table.
 | `timestamp` | TEXT | UTC ISO 8601 |
 | `entity_type` | TEXT | column, table, file, function, class, endpoint, dependency, env_var, index, schema, config, other |
 | `entity_path` | TEXT | Dot/slash notation path (see conventions below) |
-| `change_type` | TEXT | add, remove, modify, rename, retype, create, delete, index_add, index_remove, migrate |
+| `change_type` | TEXT | Validated `ChangeType` values: add, remove, modify, rename, retype, create, delete, index_add, index_remove, migrate, supersede, revert, reject |
 | `diff` | TEXT | The actual change — SQL migration, code diff, or description |
 | `reasoning` | TEXT | Why the change was made — the captured intent |
-| `agent` | TEXT | Which AI agent (claude-code, cursor, copilot, human, etc.) |
+| `agent` | TEXT | Agent or tool name (free text; use `human` for manual entries) |
 | `session_id` | TEXT | Agent session/conversation ID |
 | `git_commit` | TEXT | Git commit hash this change lands in |
 | `project` | TEXT | Repository/project name |
@@ -148,7 +235,7 @@ The `reasoning` field is validated at write time — the server returns a `warni
 
 The `changeset_id` field groups related events under a shared slug (e.g. `"add-stripe-billing"`). All events in a changeset can be retrieved together via the `changeset` tool.
 
-The `rename_from` field (with `change_type="rename"`) records a rename as the dual-event pattern — a `rename` event on the old path plus a `create` event on the new path with `metadata.renamed_from` set — so blame/diff/`prior_attempts` on the new path keep the history. Rename is a `log_change` parameter, not a separate tool.
+The `rename_from` field (with `change_type="rename"`) records a rename as the dual-event pattern — a `rename` event on the old path plus a `create` event on the new path with `metadata.renamed_from` set. This is a recorded reference, not automatic history traversal: use blame/diff on the new path to find the old path, then query the old path separately for prior decisions. The default `prior_attempts` filter may omit the new path's active create event. Rename is a `log_change` parameter, not a separate tool.
 
 `entity_path` is canonicalized on write (strip `./`, collapse `//`, normalize separators to `/`, trim; **case preserved**) at a single storage chokepoint shared by the MCP and CLI write paths, so `src/auth.py::login` and `./src/auth.py::login` resolve to the same entity. The `selvedge migrate-paths` CLI backfills existing rows.
 
@@ -171,7 +258,7 @@ Full-text substring search across `entity_path`, `diff`, `reasoning`, `agent`.
 Given an `entity_path` or a free-text `description`, return prior change attempts on that entity, each annotated with an inferred `outcome` (`reverted` / `reopened` / `active`), a `confidence` (`proximity_high` / `proximity_low`), `outcome_reasoning` (why a reverted attempt was rejected), and — since v0.3.9.1 — the supersede-trail fields `superseded_by`, `supersede_reasoning`, `current_status`, plus `match_type` / `similarity`. Outcome is inferred from add→remove proximity within a configurable window, upgraded by explicit `revert` events (v0.3.9.1) and explicit supersede links; the `reject` type arrives in v0.3.11. An optional `fuzzy` query adds semantically similar records via the `selvedge[semantic]` extra (substring fallback with a note when absent). Conservative-recall: `min_confidence` defaults to `proximity_high`, so an empty list is the preferred answer over a false positive. Templated, no LLM in core, pull-only.
 
 ### `stale_decisions`
-Two surfacing rules since v0.3.9.1, both deterministic. **Date-based** (`flag="revisit_due"`, v0.3.8): events whose `revisit_after` has passed AND whose entity is still in active use — queried (`blame` / `diff` / `prior_attempts`) at or after the decision, or the decision's `changeset_id` saw later sibling activity; **pure age alone never surfaces**, which is the noise defense against old-but-correct decisions. **Condition-based** (`flag="review_suggested"`, v0.3.9.1): events whose `stale_when` text keyword-overlaps a *later* change event (≥2 meaningful tokens) — the named invalidation evidence may have happened; surfacing only, the follow-up is an explicit `supersede`. Filterable by `entity_path`, `project`, `agent`. Each result is the event plus `flag`, `revisit_due`, `days_overdue`, `active_use_signals`, `matched_terms`, `matched_event_id`, and a templated `stale_reason`. `expires_when` evaluation arrives in v0.3.11. Templated, no LLM.
+Two surfacing rules since v0.3.9.1, both deterministic. **Date-based** (`flag="revisit_due"`, v0.3.8): events whose `revisit_after` has passed AND whose entity is still in active use — queried (`blame` / `diff` / `prior_attempts`) at or after the decision, or the decision's `changeset_id` saw later sibling activity; **pure age alone never surfaces**, which is the noise defense against old-but-correct decisions. **Condition-based** (`flag="review_suggested"`, v0.3.9.1): events whose `stale_when` text keyword-overlaps a *later* change event (≥2 meaningful tokens) — the named invalidation evidence may have happened; surfacing only, the follow-up is an explicit `supersede`. Filterable by `entity_path`, `project`, `agent`. Each result is the event plus `flag`, `revisit_due`, `days_overdue`, `active_use_signals`, `matched_terms`, `matched_event_id`, and a templated `stale_reason`. `expires_when` evaluation arrives in v0.3.11. Templated, no LLM. `metadata` in `stale_decisions` and `selvedge stale --json` remains the stored JSON string; parse it defensively when an object is needed. Other read tools attempt to decode the stored JSON; do not assume non-object metadata has a consistent type.
 
 ---
 
@@ -202,7 +289,9 @@ selvedge log payments add --constraint "..." --stale-when "..."  # structured de
 selvedge migrate-paths                     # dry-run re-canonicalization + collisions report
 selvedge migrate-paths --apply             # write canonical entity_paths (backfill)
 selvedge stats                             # tool call coverage (per-tool, per-agent, missing-reasoning)
-selvedge doctor                            # PASS/WARN/FAIL health check (DB path, schema, hook, MCP wiring)
+selvedge doctor                            # PASS/WARN/FAIL health check (DB path, schema, hook, recorded local activity; not client wiring)
+selvedge doctor --agent codex              # project hook configuration; client activation remains unverified
+selvedge ledger --json                     # read-only decision snapshot with attribution and chain checks
 selvedge import ./migrations/              # backfill from SQL/Alembic migration files
 selvedge import ./migrations/ --dry-run   # preview without writing
 selvedge import --from-git --since v0.3.0  # seed pre-Selvedge reverts from git history (v0.3.9.1)
@@ -211,7 +300,7 @@ selvedge install-hook                      # install git post-commit hook
 selvedge backfill-commit --hash abc123     # manually backfill a git commit hash
 ```
 
-All commands support `--json` for machine-readable output.
+Read commands support `--json` for machine-readable output; check each command's `--help` for its options.
 
 ---
 
@@ -237,7 +326,10 @@ selvedge-server
 python -m selvedge.server
 ```
 
-### Claude Code config (~/.claude/config.json)
+### Local stdio MCP configuration
+
+Register `selvedge-server` in your client's MCP settings. This common JSON
+shape is illustrative; use the settings format and location your client expects.
 ```json
 {
   "mcpServers": {
@@ -266,10 +358,12 @@ python -m selvedge.server
 
 ## System prompt / end-user agent instructions
 
-Add this to the agent's system prompt or `CLAUDE.md` of any project that uses Selvedge:
+Add this to the agent's system prompt or project instruction file:
 
 ```
-You have access to Selvedge (MCP server: selvedge) for change tracking.
+Use Selvedge for change tracking through its CLI or optional MCP connection
+(MCP server: selvedge). Both use the same local store. Use whichever route is
+available in the current workflow.
 
 Rules:
 - Call selvedge.log_change immediately after adding, modifying, or removing
@@ -278,7 +372,7 @@ Rules:
   Write at least one full sentence — the server will warn on empty, very short,
   or generic values like "user request" or "done".
   Good example: "User asked to add 2FA — needs phone number to send SMS codes."
-- Set `agent` to "claude-code" (or whichever agent you are).
+- Set `agent` to a stable name for the agent or tool making the change.
 - Set `session_id` if you have access to the current session/conversation ID.
 - Set `git_commit` to the commit hash once you know it.
 - For multi-entity changes (e.g. adding a whole feature), set a shared `changeset_id`
@@ -287,9 +381,8 @@ Rules:
 - Before editing an entity, call selvedge.prior_attempts on it — if the same change
   was tried before and reverted, you'll see the prior reasoning and why it was
   rejected, and can change your plan instead of repeating a rejected approach.
-  (If the Selvedge PreToolUse hook is installed, this check is enforced:
-  schema/migration edits are blocked until prior_attempts has been consulted
-  this session.)
+  (Where a compatible edit-gate hook is installed and active, watched edits
+  require this lookup. Hook capabilities and activation depend on the client.)
 - A reverted decision is not a permanent ban. If the constraint that killed it
   no longer holds, re-open it explicitly with change_type="supersede" (never
   re-apply a reverted change without superseding it first). Use
@@ -297,10 +390,10 @@ Rules:
 - Then call selvedge.diff or selvedge.blame for the entity's broader history before
   conflicting with past decisions.
 
-The same operations are on your shell. Selvedge is MCP-first, but the identical
-local store is also a CLI (selvedge is on your PATH after install). When the MCP
-server isn't loaded, you're in a shell-only subagent, or you just want to keep
-context light, use the equivalents:
+The same operations are on your shell. The CLI and MCP interface use the same
+local store (selvedge is on your PATH after install). The CLI does not require
+a running MCP server. Use the route that fits the current workflow and keeps
+context light:
 - Check an entity first: selvedge prior-attempts <entity>, then selvedge blame /
   selvedge diff for its broader history.
 - Log a change: selvedge log <entity> <change_type> --reasoning "<why>"
@@ -321,10 +414,11 @@ Add --json to any read command; selvedge <command> --help gives detail on demand
 
 > **Keeping this accurate:** The source of truth for what's shipped is `CHANGELOG.md`.
 > If checkboxes here drift from reality, trust the changelog and update this file.
-> A weekly scheduled check flags any mismatch automatically.
+> Reconcile this plan against the changelog at each release. The current-status
+> section above takes precedence over historical sequencing notes.
 
 ### Phase 1 — Core (DONE ✓ · v0.1.0)
-- [x] MCP server with 5 tools (log_change, diff, blame, history, search) — `changeset` added in v0.2.1, current count is 6
+- [x] MCP server with 5 tools (log_change, diff, blame, history, search) — `changeset` added in v0.2.1; the current eight-tool surface also includes `prior_attempts` and `stale_decisions`
 - [x] SQLite storage with WAL mode
 - [x] CLI (init, status, diff, blame, history, search, log, stats)
 - [x] Local tool call telemetry + `scripts/coverage_check.py`
@@ -376,7 +470,7 @@ Add --json to any read command; selvedge <command> --help gives detail on demand
       "fixe"/"fixed", not "fix"/"fixed"; same for add/remove/update/change)
 - [x] Public API exports in `__init__.py` with `__all__` and frozen-surface
       test (`tests/test_public_api.py`)
-- [x] CI gates: ruff, mypy (pragmatic strict), pytest-cov ≥85%; current 92%
+- [x] CI gates: ruff, mypy (pragmatic strict), pytest-cov ≥85%; 92% at that milestone
 - [x] MCP protocol smoke tests (`tests/test_mcp_protocol.py`) — boots real
       `selvedge-server` subprocess and round-trips every tool over stdio
 
@@ -519,7 +613,7 @@ github.com).
 > wrong" surface. Verify so users can detect corruption. Backup so
 > they have a known-good snapshot to fall back to. The retention
 > half ships separately in v0.3.6; salvage (`selvedge repair`)
-> ships in v0.3.15 only if telemetry shows corruption incidents
+> remains conditional in Phase 2.21, only if reported corruption incidents
 > warrant it. Theme: *find out what's wrong, take a safe snapshot.*
 
 - [x] **`selvedge verify` command** — runs SQLite's
@@ -618,7 +712,7 @@ github.com).
 > the positioning artifacts (demo, comparison page, README) because
 > shipping the tool without making the wedge visible wastes the
 > cycle. Supporting CLI surface (`audit` / `digest` / `pr-comment`)
-> ships separately in v0.3.16 (deferred from v0.3.9, which was
+> remains proposed in Phase 2.22 (deferred from v0.3.9, which was
 > reassigned to the Agent Trace exporter). Theme: *make the wedge
 > legible — and
 > the entity matching it relies on canonical.*
@@ -692,8 +786,8 @@ github.com).
       The grouped-digest logic (changesets touched, agents
       involved, top entities by activity) lands in
       `selvedge.aggregates.summary()` as a pure Python function
-      that v0.3.16's `selvedge audit` and `selvedge digest`
-      consume directly. **Tool-surface discipline call**: an
+      that the proposed `selvedge audit` and `selvedge digest`
+      commands in Phase 2.22 would consume directly. **Tool-surface discipline call**: an
       MCP `summary` tool would be a genuinely new shape (aggregate
       vs. event-list), but the agent-facing use case is thin —
       agents calling `prior_attempts` already get the relevant
@@ -701,7 +795,7 @@ github.com).
       to MCP later only if usage telemetry shows agents actually
       reach for an aggregate primitive. Schema-versioned via
       `summary_version` in the dataclass so the shape can be
-      lifted to MCP without breaking the v0.3.16 CLI consumers.
+      lifted to MCP without breaking future CLI consumers.
 - [x] **Positioning artifacts (release-blocker, not optional polish):**
     * `docs/comparison.html` update naming `prior_attempts` as the
       "alternatives tried, rejected paths" capability the
@@ -765,8 +859,8 @@ github.com).
 - **`summary` library-only ships under-served if agents *do*
   want an aggregate MCP primitive**: defended by the
   `summary_version` field on the dataclass — schema-versioned
-  from day one so lifting it to MCP later doesn't break the
-  v0.3.16 CLI consumers. Promotion criterion is telemetry signal,
+  from day one so lifting it to MCP later doesn't break future
+  CLI consumers. Promotion criterion is telemetry signal,
   not a roadmap commitment.
 - **Keep-separate decision for `prior_attempts` (and v0.3.8's
   `stale_decisions`) deserves to be documented, not just
@@ -813,7 +907,7 @@ github.com).
       output, no LLM calls.
 - [x] **`selvedge stale` CLI command** — same data surface,
       terminal-formatted, `--json` for cron / Slack jobs. Composes
-      with `selvedge digest` (v0.3.16) so the morning report can
+      with the proposed `selvedge digest` (Phase 2.22) so the morning report can
       include "decisions that aged out yesterday."
 - [x] **Reasoning-quality validator nudge** — when `change_type` is
       in `{add, modify, create, migrate}` and `entity_type` looks
@@ -859,7 +953,7 @@ github.com).
 > native model, the 8-tool MCP surface, and SQLite storage are untouched.
 > **The originally-planned developer-ergonomics CLI surface (`audit` /
 > `digest` / `pr-comment`) was displaced by this pull-forward and now
-> lands in Phase 2.22 (v0.3.16).** Full mapping in
+> remains proposed in Phase 2.22, without a release assignment.** Full mapping in
 > `docs/agent-trace-interop.md`. Theme: *compatible producer, not
 > competitor — shipped early.*
 
@@ -1117,25 +1211,11 @@ github.com).
   warning that didn't fire; a false warning on every write teaches
   agents to ignore the warnings list.
 
-> **Sequencing after v0.3.10 (noted 2026-08-06, post-OpenLore).**
-> The order below holds, deliberately re-affirmed: **v0.3.11 (2.17)
-> ships next** — staleness is the least-crowded, best-evidenced half
-> of active memory, and OpenLore's `verify_claim(decision-current)`
-> independently converging on decision-currency checking is
-> validation, not preemption. **v0.3.12 (2.18) gains urgency**: its
-> append-only test and CI-verified context-cost bound are exactly
-> the two claims that separate Selvedge from the deterministic
-> newcomer — they should be machine-checkable before comparison copy
-> leans on them. One order decision considered and declined: pulling
-> 2.23 (cross-harness) ahead of cross-repo (2.19/2.20) — OpenLore is
-> not capture-based, so it adds no new capture-coverage pressure;
-> revisit with adoption signal at the v0.3.12 ship. 2.24
-> (SelvedgeBench) stays last before Phase 3, on purpose: the
-> benchmark's memory arm *requires retained failures* — a store that
-> purges rejected decisions structurally cannot power it — so the
-> bench is both the proof of the wedge and the consumer of 2.17's
-> `reject`/`revert` events and 2.18's trust tiers, which must ship
-> first.
+> **Historical sequencing, superseded October 1, 2026.** The August plan
+> placed cross-repo work before cross-harness delivery and evaluation. Actual
+> v0.3.12–v0.3.16 releases prioritized setup, correctness, native adapters,
+> synthetic pilots and review context. The current-status section records the
+> delivered scope; open design work below no longer reserves point releases.
 
 ### Phase 2.17 — Active memory v2 / semantic (v0.3.11)
 > The pattern-based half of active memory. The `expires_when` column
@@ -1302,7 +1382,7 @@ github.com).
   filtered on `confidence: proximity_high` should also accept
   `confidence: exact`.
 
-### Phase 2.18 — Competitive interop + verifiable claims (v0.3.12)
+### Phase 2.18 — Competitive interop + verifiable claims (partly delivered; remaining work unassigned)
 > Items sharing a theme: making Selvedge's positioning claims
 > observable, verifiable, and interoperable. Git Notes reader makes
 > Selvedge a complement to Git AI's "open standard" framing rather
@@ -1315,8 +1395,7 @@ github.com).
 > claim, which is exactly this phase's theme. Theme: *the positioning we
 > already claim, now machine-checkable.*
 >
-> The git-import cluster can pull forward to a v0.3.x point release if the
-> trust-tier gating is wanted before v0.3.12 — none of it needs a schema
+> The git-import cluster has no release assignment. Most of it needs no schema
 > migration (the `agent="git-import"` marker already distinguishes the
 > re-derivable slice retroactively; a dedicated `provenance` field is the
 > only schema-touching item and is optional).
@@ -1326,12 +1405,13 @@ github.com).
       as "the open standard for tracking AI authorship in Git"; if
       that framing gets endorsed by Cursor / Anthropic / GitHub,
       Selvedge needs to be a *complement* to it, not a substitute.
-      Reads `refs/notes/git-ai` (or whatever ref the format settles
-      on) and maps line-range authorship into per-file `ChangeEvent`
+      Planned reader targets `refs/notes/ai`, the namespace specified by
+      [Git AI Standard v3.0.0](https://github.com/git-ai-project/git-ai/blob/main/specs/git_ai_standard_v3.0.0.md),
+      and maps line-range authorship into per-file `ChangeEvent`
       rows with `agent` populated from the note. Line ranges stored
       in `metadata` under `source_format: "git-notes"`. **Read-only
       on purpose** — export deferred to avoid entangling release
-      pacing with Git AI's format evolution. Implementation in
+      pacing with Git AI's format evolution. Proposed implementation in
       `selvedge/importers.py::parse_git_notes`.
 - [ ] **Verifiable-no-network test** — `tests/test_no_network.py`
       imports every Selvedge entry-point module and asserts
@@ -1345,22 +1425,17 @@ github.com).
 - [ ] **`selvedge ci-check` — reporter mode only.** Runs in CI on
       PR branches, computes reasoning quality / coverage ratio /
       changeset coverage against thresholds in `config.toml`.
-      v0.3.12 **always exits 0**, prints metrics, posts PR comment
+      The proposed reporter **exits 0 on threshold violations**, prints metrics, posts a PR comment
       if configured. A `--enforce` flag opts in to gating. Default
       enforcement remains deferred (no version commitment) until
       telemetry shows what natural reasoning-quality distributions
       look like — Goodhart-trap defense.
-- [ ] **Context-cost claims, CI-verified.** `scripts/schema_tax.py`
-      wired into CI as a drift guard (`--max`, already used
-      locally) and `docs/coding-agents.md` finished as the
-      published context-cost page: the MCP tool surface measured
-      (~2.6–3.4k tokens resident), the CLI path's ~zero static
-      cost, and every public number stated as a CI-verified bound
-      regenerated by the script — not a hand-measured hero figure.
-      This is a positioning claim made machine-checkable, which is
-      this phase's whole theme. What replicates in the 2026
-      literature is cost/latency at accuracy parity, so the
-      economics page *is* the evidence surface.
+- [x] **Context-cost drift guard.** `scripts/schema_tax.py --max 4600`
+      runs in CI. The v0.3.16 release measured 4,504 tokens for eight MCP tools;
+      [coding-agent guidance](coding-agents.md) explains the measurement and
+      CLI alternative. Remeasure rather than carrying forward the old
+      2.6–3.4k estimate. This gate is separate from the proposed no-network
+      and append-only code-path tests in this phase.
 - [ ] **`dev.selvedge` namespace as a stable contract; upstream
       dead, exporter kept frozen.** The v0.3.9 Agent Trace exporter
       already emits reasoning + entity provenance under
@@ -1500,9 +1575,9 @@ github.com).
   diff is what backs the hard tier, and any tier gating ships behind
   `ci-check --enforce` (opt-in), never as a silent default.
 
-### Phase 2.19 — Cross-repo CLI (v0.3.13)
+### Phase 2.19 — Cross-repo CLI (proposed; no release assigned)
 > First half of cross-repo personal-OSS memory. CLI surface ships
-> first; MCP-parameter half waits for v0.3.14 once CLI usage tells
+> first; the MCP-parameter half waits for adoption evidence once CLI usage tells
 > us if agents would even use it. Read-only union over N local
 > `.selvedge/` directories; writes still scope to the current
 > project. Theme: *your portfolio is one queryable surface, opted
@@ -1557,15 +1632,15 @@ github.com).
   `links.audit.log` audit trail + doctor surfacing recent links.
 - **Schema skew across linked DBs**: surfaced as WARN by doctor;
   union still works. Per-DB scan summary on every query (the
-  `_scan_summary` field) lands in v0.3.14 alongside the MCP
+  `_scan_summary` field) is proposed in Phase 2.20 alongside the MCP
   parameter work.
 
-### Phase 2.20 — Cross-repo MCP + write disambiguation (v0.3.14)
+### Phase 2.20 — Cross-repo MCP + write disambiguation (proposed; no release assigned)
 > Second half of cross-repo personal-OSS memory. Lights up the
 > `all_projects: bool = False` parameter across MCP read tools, adds
 > the `project` field to `LogChangeResult` so cross-repo writes are
 > never ambiguous, and ships the `_scan_summary` response field that
-> makes filter-coverage gaps visible. Ships only if v0.3.13's CLI
+> makes filter-coverage gaps visible. Ships only if Phase 2.19's CLI
 > cross-repo gets adopted — otherwise the MCP parameter is overhead
 > for no demonstrated demand. Theme: *agents get the same cross-repo
 > view as the CLI, with write resolution made visible.*
@@ -1589,7 +1664,7 @@ github.com).
       failure mode where a filter on a field that didn't exist in
       older schemas drops entries with no indication.
 - [ ] **Doctor — schema-skew + allowlist-symmetry check** for linked
-      DBs (lands here rather than v0.3.13 because the MCP-side
+      DBs (lands here rather than Phase 2.19 because the MCP-side
       complications mean this needs to be tested at both surfaces).
 - [ ] **Read-union performance test** —
       `tests/test_linked_projects_perf.py` runs common queries
@@ -1605,21 +1680,21 @@ github.com).
 #### Risks acknowledged & mitigations
 
 - **MCP parameter overhead for unproven demand**: deferred from
-  v0.3.13 specifically so we observe whether CLI cross-repo gets
-  adopted. If v0.3.13 ships and no one uses `--all-projects` after
-  a release cycle, v0.3.14 ships only the `LogChangeResult.project`
-  field and the rest deprecates back to research.
+  Phase 2.19 specifically so we observe whether CLI cross-repo gets
+  adopted. If the CLI ships and no one uses `--all-projects` after
+  a release cycle, reconsider the MCP work; a standalone
+  `LogChangeResult.project` field may still be useful.
 - **Filter coverage silently missing old entries**:
   `_scan_summary` makes the gap explicit per linked DB.
 - **Read-union performance scaling**: `test_linked_projects_perf.py`
   regression test; doctor-surfaced N-recommendation if perf
   degrades.
 
-### Phase 2.21 — Salvage when needed (v0.3.15, conditional)
+### Phase 2.21 — Salvage when needed (conditional; no release assigned)
 > Originally scoped as part of v0.3.5; deferred here because corruption
 > is the rarest failure mode in the install base and `selvedge backup`
-> (v0.3.5) plus `selvedge verify` (v0.3.5) cover 95% of the recovery
-> need. v0.3.15 **ships only if** telemetry from the install base
+> (v0.3.5) plus `selvedge verify` (v0.3.5) provide the existing recovery
+> path. Salvage **ships only if** reports from the install base
 > shows real corruption incidents that backup-restoration alone
 > doesn't address. Otherwise the bullet stays open. Theme:
 > *salvage, when telemetry shows we need it.*
@@ -1656,16 +1731,26 @@ github.com).
 
 
 
-### Phase 2.22 — Developer ergonomics (v0.3.16)
+### Phase 2.22 — Developer ergonomics (partly delivered; remaining work unassigned)
 > The CLI surface that moves Selvedge into the developer's existing
-> review and reporting workflow. None of these are wedges — they're the
-> supporting cast that turns `prior_attempts` + `summary` into a usable
-> everyday surface. **Deferred from v0.3.9 (Phase 2.15)** when the Agent
-> Trace exporter was pulled forward from Phase 3.2; re-homed here as the
-> last 0.3.x feature release, immediately before the v0.4.0
-> tool-consolidation review that decides whether `digest` / `audit`
+> review and reporting workflow. The original plan treated these as supporting
+> surfaces; Phase 2.26 now makes useful GitHub change review the first workflow
+> to improve. That does not require every command proposed here.
+> **Deferred from v0.3.9 (Phase 2.15)** when the Agent
+> Trace exporter was pulled forward from Phase 3.2. The remaining commands
+> have no release assignment; a future tool-consolidation review will decide
+> whether `digest` / `audit`
 > become pure CLI views of `summary`. Theme: *make captured intent
 > visible in the developer's existing review loop.*
+
+**Delivered in v0.3.16:** read-only `selvedge ledger`, the opt-in
+`actions/review-context` Action and `doctor --agent` project hook diagnostics.
+See [review context](review-context.md) and [agent hooks](agent-hooks.md).
+The Action reports approved base history; it is not the proposed `pr-comment`
+command. Doctor checks project configuration, executable availability and the
+bypass setting; it does not verify client activation or implement the planned
+upstream-version compatibility table. Reassess the remaining commands against
+usage of these shipped surfaces before adding overlapping interfaces.
 
 - [ ] **`selvedge audit` command** — PR-review-ready quality report
       for a given branch or commit range. Lists every entity touched
@@ -1705,37 +1790,35 @@ github.com).
   doctor row, treating third-party config paths as a versioned
   contract.
 - **`audit` / `digest` overlap with the v0.4.0 consolidation review**:
-  intentionally landed right before it, so the review settles their
-  final relationship to the `summary` MCP tool with the CLI surface
-  already in hand.
+  their relationship to the existing `summary` library helper and any
+  proposed MCP aggregate tool must be settled before adding overlapping
+  surfaces. No aggregate MCP tool or reporting CLI is shipped today.
 
-### Phase 2.23 — Capture coverage: cross-harness delivery (v0.3.17)
-> The delivery loop (gate + session-start + pre-compact) is
-> Claude-Code-shaped as of v0.3.10. This phase ports the
-> capture/delivery contract to other harnesses, answering the one
-> real coverage gap in the capture story: an agent that never calls
-> the tool never writes the memory, and a harness with no hook wired
-> never gates or delivers. Cursor first — its hooks API is shipped
-> and documented, with pre-execution events and completed-thought
-> surfaces. Microsoft's Agent Host Protocol second, as an explicit
-> spike — a DRAFT protocol carrying a totally-ordered event stream
-> across four harnesses (Copilot / Claude / Codex / ACP), where one
-> integration covers all four but "breaking changes expected" is in
-> the spec's own words. Theme: *same store, same discipline, more
-> harnesses.*
+### Phase 2.23 — Capture coverage: cross-harness delivery (adapters shipped; validation ongoing)
+> **Partly delivered in v0.3.15; diagnostics added in v0.3.16.** Native
+> adapters now cover Codex, Cursor, VS Code Copilot Local, Gemini CLI and
+> Windsurf/Cascade alongside the existing Claude Code integration. Client
+> capabilities differ; configuration and protocol tests do not prove native
+> activation. Theme: *same store, explicit coverage and observable delivery.*
 
-- [ ] **Adapter contract doc** — what a harness must expose for
-      capture/delivery parity: a pre-write gate point, a
-      session-start injection point, a pre-destruction (compact)
-      point, and a place to run the `selvedge` CLI. Written against
-      the harnesses surveyed; becomes the checklist any new adapter
-      PR fills in, so adapters accrete against a contract instead
-      of ad hoc.
-- [ ] **Cursor hooks adapter** — gate + delivery parity where
-      Cursor's hook surface allows, wiring the existing hooks CLI
-      into Cursor's hook config the way the plugin does for Claude
-      Code. `selvedge setup` and the 2.22 setup-detection version
-      contract learn the Cursor hook config path.
+- [x] **Adapter capability and activation guide** — [agent hooks](agent-hooks.md)
+      documents each client's available lifecycle events, setup/trust steps,
+      fail-open behavior and a disposable-project validation procedure.
+- [x] **Native adapters and preserving setup merges** — v0.3.15 added five
+      client protocols. Codex, Cursor, Copilot Local and Gemini support startup
+      context and advisory compaction notifications; Windsurf supports edit
+      and command checks only. Notifications are not model context injection.
+- [x] **Protocol and configuration regression tests** — native payloads,
+      subprocess output/exit contracts, SQLite decisions and preservation of
+      unrelated or customized configuration are covered.
+- [x] **Project diagnostics** — v0.3.16 `doctor --agent CLIENT` checks the
+      six clients' project hook configuration, shell executable availability
+      and bypass setting. Client activation remains unknown.
+- [ ] **Broader native-client validation** — retain client/version receipts
+      for actual startup, edit, lookup/retry and compaction behavior. The
+      agent-hooks guide records one observed Codex edit-gate/lookup/retry
+      path; startup/compaction and the other four new clients still need
+      native end-to-end checks. Do not infer these from protocol tests.
 - [ ] **AHP watcher — a spike, explicitly.** Evaluate what
       *deterministic* capture and delivery the AHP event stream
       supports: ordered tool/file events are low-tier provenance
@@ -1745,9 +1828,9 @@ github.com).
       is out — that's the LLM-shaped hole the non-goals forbid.
       Timeboxed; ends in a written promote-or-park verdict either
       way.
-- [ ] **Tests** — adapter-contract conformance suite for the
-      Cursor path (~15), spike artifacts excluded from the suite.
-      Soft budget: ≤25 new tests.
+- [ ] **Follow-up tests** — add regression coverage for failures found in
+      native-client validation. Existing protocol coverage is delivered;
+      spike artifacts remain separate from the package suite.
 
 #### Risks acknowledged & mitigations
 
@@ -1761,21 +1844,32 @@ github.com).
   harness that can't meet the contract gets a documented partial
   integration, not a bespoke fork of the hook logic.
 
-### Phase 2.24 — SelvedgeBench: failure-avoidance evaluation (v0.3.18)
-> No published benchmark isolates "given memory of a prior failed
-> attempt, does the agent avoid repeating it?" on real repos with a
-> memory-ablated control — the closest prior art (BenchTrace's
-> failure-avoidance-rate metric, arXiv 2605.29225) stops at
-> reflection quality. A first-of-kind claim is available, and the
-> bar for 2026 reviewers is known: a token-matched control arm and
-> reported write-path cost, because three independent 2026 studies
-> found memory modules failing token-matched baselines on accuracy
-> while cost/latency-at-parity results replicate. This phase is
-> also the honest test of the entity-granularity bet: fine-grained
-> memory organization is unoccupied territory with a measured
-> warning attached (arXiv 2604.27003 — strong forward transfer can
-> coexist with induced forgetting). Measure it before it becomes a
-> headline claim. Theme: *the claim, measured, against a control.*
+### Phase 2.24 — SelvedgeBench: failure-avoidance evaluation (pilots published; broader evaluation open)
+> **Synthetic pilots are included through v0.3.17; the broader benchmark
+> remains open.** They cover configuration choices and small authored function
+> edits with seeded decisions, not real repository histories or capture quality.
+> It establishes a reproducible starting point, not a first-of-kind or
+> general superiority claim. Theme: *the claim, measured against controls.*
+
+- [x] **In-repository harness** — `bench/decision_memory/`, outside runtime
+      dependencies, with frozen schedules, fresh sessions, model/configuration
+      receipts, observable tool traces and deterministic final-choice scoring.
+- [x] **48-trial configuration pilot** — published September 25. Selvedge,
+      decision-file and inline-fact conditions each scored 12/12; no-memory
+      scored 8/12. No demonstrated advantage over those information baselines.
+- [x] **24-trial matched injection pilot** — published October 1. Still-valid
+      rejected choices repeated in 4/6 eligible no-memory trials and 0/6
+      injected-record trials; stale/unrelated controls passed. Two eligible
+      synthetic tasks, three repeats each; not token-matched, not native hooks.
+- [x] **18-attempt coding method pilot** — published October 10 and included
+      in v0.3.17. No memory, maintained Markdown and Selvedge-injected history
+      each passed 6/6. Three authored function tasks, two draws per task and arm;
+      no performance advantage or avoided no-memory failure was observed.
+      Delivery was verified; autonomous capture and native hook delivery were not.
+- [x] **Results and limits retained** — reports, every measured trial and
+      separate technical-smoke history are linked from the
+      [decision-memory pilot](../bench/decision_memory/README.md) and
+      [coding-memory pilot](../bench/coding_memory/README.md).
 
 - [ ] **Task substrate** — failed-attempt scenarios derived from
       real repository histories (revert-then-retry cycles; the 2.18
@@ -1800,15 +1894,10 @@ github.com).
       the measurement that decides whether Phase 2.17's
       selection-order contract ever grows a ranking step. Lives in
       the bench harness; the zero-LLM core is untouched.
-- [ ] **Harness placement** — separate repo or `bench/` directory,
-      decided at spike start (separate repo keeps the core
-      dependency footprint clean). CLI support lands in the package
-      only if the bench needs a stable export surface that doesn't
-      already exist.
 - [ ] **Entity-granularity ablation** — the same tasks run at
       file-level vs entity-level memory, so the granularity claim
       gets a number attached (in either direction).
-- [ ] **Written result, whatever the outcome** — including a
+- [ ] **Broader written result, whatever the outcome** — including a
       negative or mixed result. Audience: the SE-research cluster
       measuring agent-context decay and the agent-memory workshop
       venue that now exists for exactly this.
@@ -1829,7 +1918,119 @@ github.com).
   front, and no leaderboard ambitions — one rigorous result beats
   a maintained ranking.
 
+### Phase 2.25 — Lightweight shared core
+
+**Status: initial checks and standard implemented in this branch, unreleased;
+remaining work has no release assigned.** Preserve a local core that the Python
+library, CLI, MCP and review integrations can reuse. This serves all three product
+values without requiring a new service or a wholesale rewrite.
+
+- [x] **Standing standard and core isolation check.** The
+      [engineering standard](engineering-standards.md#lightweight-and-powerful)
+      records the usefulness-versus-cost question. A regression check exercises
+      saving, reopening and retrieving a decision without third-party packages
+      and with Python socket activity blocked. It protects that path, not every
+      CLI or integration.
+- [ ] **Measure the affected boundaries before changing them.** Record the
+      environment, command and baseline for installation dependencies, startup,
+      storage/retrieval and context/output size where a proposed change affects
+      them. Use the [core audit](design/lightweight-core-audit.md) as a starting
+      point. Local samples do not establish a performance advantage.
+- [ ] **Keep decision behavior shared.** Reuse the existing storage, validation
+      and presentation helpers. Where a second integration needs a common
+      operation, define that boundary and verify event identity, rejection and
+      supersession meaning, unknown states and limits across its callers.
+      Transport, authentication and UI stay in adapters; do not make one adapter
+      call another or duplicate decision semantics.
+- [ ] **Assess optional packaging separately.** The current distribution
+      requires MCP, Click and Rich even when a caller uses only the library.
+      Compare the installation benefit and migration cost of making integration
+      dependencies optional. Preserve existing install commands and entry points
+      unless a reviewed compatibility plan says otherwise. This is an assessment,
+      not a shipped smaller package or a commitment to split it.
+
+Accept a core change when it improves a named workflow, the affected behavior
+passes its existing and focused new checks, and the measured cost is justified.
+Do not add a dependency or abstraction solely for a hypothetical future adapter.
+
+### Phase 2.26 — GitHub change review first
+
+**Status: quieter no-match reporting and compact context implemented for
+v0.3.18, with a limited synthetic GitHub lifecycle validated. The broader
+workflow remains planned.** Improve the existing ledger and Action
+before adding overlapping commands. The goal is to help a reviewer understand
+applicable recorded decisions with less reading and fewer interruptions.
+
+- [x] **Quiet when there is no matching history.** A healthy no-match run does
+      not create a new PR comment. It still records a job summary and updates
+      an existing comment so old context cannot appear current. Integrity
+      failures remain visible; missing history never means approval.
+- [x] **Compact, useful context.** Put the recorded reason, constraint,
+      rejected/reverted approach and explicit revision evidence ahead of routine
+      metadata. Keep details available within a stated output budget and disclose
+      omissions. Do not infer semantic conflict, correctness or capture
+      completeness. An unevaluated expiry condition must remain labeled as such.
+      *Implemented for v0.3.18; protocol tests and limited
+      [synthetic GitHub receipts](review-context.md#native-validation) are recorded.*
+      The comment lists decision evidence first within the `budget`
+      input, links the base-commit store, points to the job summary with stable
+      text (no per-run link, so unchanged re-runs make no write), and counts
+      omissions by event limit and by budget, including how many events beyond
+      the limit are decision evidence.
+- [ ] **Preserve source and trust boundaries.** Keep publication-approved base
+      history, exact base/head revisions, literal untrusted text and explicit
+      unknown states. Do not execute PR-head code or silently include decisions
+      authored only on the PR branch. Retain deterministic output and no model
+      calls in core; use the same local read path for inspectable evidence.
+- [ ] **Validate on GitHub.** Exercise relevant, irrelevant, superseded, renamed,
+      empty and oversized cases, then retain native GitHub run evidence for the
+      supported workflow. Protocol tests or a generated workflow are not proof
+      that GitHub executed it. This is separate from native agent-hook activation.
+      Initial creation, unchanged reruns, refresh to no history and fresh
+      no-history suppression passed with a synthetic fixture and a 2,000-character
+      budget. The broader native case matrix remains open.
+- [ ] **Observe actual review use.** Compare with normal review and maintained
+      decision files. Record relevant and distracting context, decisions affected,
+      reading effort and notification volume, including negative feedback.
+      Set the pilot sample and stop/expand criteria before running it. If the
+      report adds effort without useful decisions, simplify or narrow it before
+      expanding to another surface.
+
+Completion requires evidence of usefulness and acceptable burden in the tested
+review workflow. A compact template alone does not establish that result.
+
+### Phase 2.27 — One editor, same core
+
+**Status: future work, conditional on useful GitHub review evidence; no editor
+or release assigned.** Choose one editor from an actual user workflow. Existing
+client setup presets do not establish a need for an extension in every editor.
+
+- [ ] **Select one concrete task and editor.** Start with on-demand context for
+      the current file or proposed change, with a way to inspect the source
+      decision. Add explicit recording or supersession only where that workflow
+      needs it; avoid recreating all CLI and MCP commands in a new UI.
+- [ ] **Use the shared core.** Reuse the same records, retrieval rules, limits
+      and unknown states. The integration must work without a running MCP
+      server, hosted account or new default background service. Keep its UI and
+      integration dependencies optional for users of other paths.
+- [ ] **Validate the chosen workflow.** Test the actual editor/version, evidence
+      navigation, bounded output, disabled behavior and removal. Measure the
+      setup, response and attention costs that it adds. Claim only the tested
+      capabilities, not cross-editor parity.
+- [ ] **Expand only after use.** Retain real user feedback and compare with the
+      CLI/review path. A second editor or remote service needs its own demonstrated
+      problem; integration count is not the success measure.
+
+The earlier separate-extension-repository and 90-day scaffolding gate is
+superseded by this workflow gate. Repository layout is an implementation choice.
+
 ### Phase 3 — Backend rewrite + tool rename (v0.4.0)
+> **Conditional proposal.** Phases 2.25–2.27 are the current sequence. A backend
+> rewrite or remote service is not a prerequisite for them. Revisit the storage
+> proposal only when an actual sharing or concurrency need justifies its cost;
+> assess necessary MCP maintenance independently. The version labels below are
+> historical groupings, not release commitments.
+>
 > First release in the breaking-changes window. Bundles the storage
 > backend abstraction and the deferred MCP tool-name rename so users
 > absorb both API breaks in one cycle. HTTP+auth ships separately in
@@ -1840,12 +2041,12 @@ github.com).
 > Theme: *one breaking-change cycle, one focused scope.*
 
 - [ ] **MCP tool-surface consolidation review (gate before any
-      other v0.4.0 changes ship).** By v0.3.11 the tool count is
-      ~9 (`log_change`, `diff`, `blame`, `history`, `changeset`,
-      `search`, `summary`, `prior_attempts`, `stale_decisions`).
+      other v0.4.0 changes ship).** As of v0.3.16 there are eight tools:
+      `log_change`, `diff`, `blame`, `history`, `changeset`, `search`,
+      `prior_attempts`, `stale_decisions`. `summary` is library-only.
       `history` plus `changeset_id` filter overlaps `changeset`;
-      `summary` plus `selvedge digest` / `selvedge audit` overlap
-      in shape. Past ~10 tools agents hit decision-fatigue.
+      Any proposed aggregate MCP tool and `digest` / `audit` commands
+      would also need an overlap review before expanding this surface.
       Required output: a written decision in this section on
       whether `changeset` is subsumed by `history`, whether
       `summary` is the canonical digest with `digest` / `audit`
@@ -1854,10 +2055,9 @@ github.com).
 - [ ] **`StorageBackend` protocol + PostgreSQL backend** —
       `storage_sqlite.py` and `storage_pg.py` both implement
       `StorageBackend`. Configurable via `SELVEDGE_BACKEND` env var
-      (e.g. `postgresql://...`). **`LinkedReadStorage` rewrite**
-      lands as part of this work — v0.3.13 shipped SQLite-only;
-      this release reimplements it against the new protocol so
-      cross-repo union queries work against any backend mix.
+      (e.g. `postgresql://...`). If Phase 2.19's proposed
+      `LinkedReadStorage` ships first, adapt it to this protocol; otherwise
+      design both against it. Cross-repo union queries are not shipped.
 - [ ] **MCP tool-name prefix migration** — rename `diff`,
       `history`, `search` (and any tool kept after consolidation
       with a too-generic name) to `selvedge_*` form. Deprecation
@@ -1903,6 +2103,13 @@ github.com).
   full test suite runs against both backends in CI from day one.
 
 ### Phase 3.1 — HTTP REST + auth (v0.4.1)
+> **Conditional proposal.** Start implementation only for a demonstrated remote
+> sharing need that the local workflow cannot serve. Choose the appropriate
+> transport then; REST and remote MCP are options, not mandatory expansion.
+> Preserve local use without accounts or a paid/hosted default. The detailed
+> design below is retained for that decision, not scheduled ahead of GitHub
+> review or the first editor.
+>
 > The wire-protocol layer. Exposes every MCP server operation over
 > HTTP for clients that can't speak MCP directly (CI gates,
 > compliance scanners, dashboards). API-key authentication for the
@@ -1912,6 +2119,13 @@ github.com).
 > aren't tangled with storage regressions. Theme: *Selvedge over
 > the wire, gated.*
 
+- [ ] **Remote-agent design gate** — choose the client-facing transport
+      (REST, remote MCP or both), authentication and actor identity, project
+      permission boundaries, credential rotation and a storage/concurrency
+      model suitable for remote writers. API keys below are a proposed REST
+      baseline, not a claim of compatibility with authenticated MCP clients.
+      Keep local stdio and same-host SQLite available. Do not distribute a
+      live WAL database through network filesystems or file-sync services.
 - [ ] **HTTP REST API layer (FastAPI)** — exposes every MCP server
       operation over HTTP. Endpoint list reflects whatever the
       v0.4.0 tool-consolidation review produced. **Designed against
@@ -1993,12 +2207,18 @@ github.com).
 
 
 ### Phase 4 — Platform (hosted business)
+> **Deferred options, not the product's destination.** The earlier hosted-business
+> assumption is superseded by the lightweight local-core direction. Each item
+> needs a concrete user need and a review of its burden. None is a prerequisite
+> for the library, CLI, MCP, GitHub review or first editor; no hosted or paid
+> account becomes the default.
+
 - [ ] Web dashboard (React + the REST API)
 - [ ] Cross-repo queries (server-side, multi-tenant, with auth and
       cross-user permissioning). The single-user OSS variant —
       read-only local overlay across `.selvedge/` directories the same
-      user owns — ships separately as Phases 2.19 / 2.20 (v0.3.13 +
-      v0.3.14). Hosted is for teams sharing context across users;
+      user owns — remains proposed in Phases 2.19 / 2.20, with no release
+      assigned. Hosted is for teams sharing context across users;
       OSS is for individuals across their own portfolio.
 - [ ] Team/org-level retention policies (per-tenant, configurable
       independently from the project-local `retention_days_events` +
@@ -2110,11 +2330,14 @@ applies to every new result type by default.
 
 ### Test-surface budget per phase
 
-Test count: 57 at v0.1.0 → 244 at v0.3.1 → 282 at v0.3.2 → ~336 at
-v0.3.4. Continuing the trajectory naively puts the suite at 500+ by
-v0.4.0, with proportional CI-runtime and flakiness costs. The
-release-scope restructure (2026-05-10) replaced 4 broad phases with
-11 narrower phases, so the per-phase budgets shrunk in step.
+The v0.3.16 release ran 1,255 tests with no skips and 90.24% coverage.
+The budgets below originated in the May 2026 phase plan; they are scope
+guidance, not current test counts or assigned release capacity. Phases
+2.23/2.24 have already delivered subsets in v0.3.15–v0.3.16. Keep
+follow-up tests focused on meaningful behavior and regressions.
+Phases 2.25–2.27 use the existing relevant checks and add focused coverage at
+changed boundaries; size that work with each implementation rather than treating
+a new test count as evidence of usefulness.
 
 **Soft budget per phase** (target, not a hard cap):
 
@@ -2127,13 +2350,13 @@ release-scope restructure (2026-05-10) replaced 4 broad phases with
 | 2.15 | v0.3.9  | ≤ 20 new tests (Agent Trace export, pulled forward from 3.2; actual 25) |
 | 2.16 | v0.3.10 | ≤ 45 new tests (two-theme combine: config + delivery; overrun called out) |
 | 2.17 | v0.3.11 | ≤ 40 new tests (raised from ≤25 for the release-thread cluster; overrun by the pulled-forward tamper-evidence chain — called out in release notes) |
-| 2.18 | v0.3.12 | ≤ 35 new tests (raised to absorb the git-import cluster + context-cost CI) |
-| 2.19 | v0.3.13 | ≤ 30 new tests |
-| 2.20 | v0.3.14 | ≤ 25 new tests |
-| 2.21 | v0.3.15 | ≤ 15 new tests (conditional ship) |
-| 2.22 | v0.3.16 | ≤ 30 new tests (developer ergonomics, deferred from v0.3.9) |
-| 2.23 | v0.3.17 | ≤ 25 new tests (cross-harness adapters; spike work excluded) |
-| 2.24 | v0.3.18 | ≤ 20 new tests (bench harness-internal; core delta ~0) |
+| 2.18 | Unassigned remaining work | ≤ 35 new tests (raised to absorb the git-import cluster + context-cost CI) |
+| 2.19 | Unassigned remaining work | ≤ 30 new tests |
+| 2.20 | Unassigned remaining work | ≤ 25 new tests |
+| 2.21 | Unassigned remaining work | ≤ 15 new tests (conditional ship) |
+| 2.22 | Unassigned remaining work | ≤ 30 new tests (developer ergonomics, deferred from v0.3.9) |
+| 2.23 | Unassigned remaining work | ≤ 25 new tests (cross-harness adapters; spike work excluded) |
+| 2.24 | Unassigned remaining work | ≤ 20 new tests (bench harness-internal; core delta ~0) |
 | 3    | v0.4.0  | ≤ 50 new tests |
 | 3.1  | v0.4.1  | ≤ 30 new tests |
 | 3.2  | v0.4.2  | — (delivered early in v0.3.9 / Phase 2.15) |
@@ -2340,9 +2563,14 @@ headline goal. They live here so the decision to defer is visible —
 not lost in chat history — and so they can be promoted back into a
 phase when the gating condition is satisfied.
 
-**VS Code extension scaffolding.** Lives in a separate repo, has a
-separate ship cadence, and depends on the `summary` MCP tool from
-v0.3.7 to spec against. Promote to a phase when (a) a tracking
+**VS Code extension scaffolding — historical gate superseded by Phase 2.27.**
+One editor is now the next workflow after useful GitHub review evidence; it is
+not yet selected. The following older repository/ownership conditions do not
+block a focused implementation using the same core. The original proposal:
+lives in a separate repo, has a
+separate ship cadence, and would consume the existing `summary` library
+helper or an explicitly designed API; no `summary` MCP tool is shipped.
+Promote to a phase when (a) a tracking
 issue exists, (b) a named owner commits to a 90-day shipping
 review, and (c) the extension repo has been created. Until then,
 roadmap noise.
@@ -2393,8 +2621,8 @@ Add observability surface to the HTTP layer post-v0.4.1.
 Promote when the HTTP layer ships and operational requirements
 surface from real deployments.
 
-**Selvedge → Git Notes writer (export direction).** v0.3.12 ships
-a one-way reader from Git Notes; the write direction would
+**Selvedge → Git Notes writer (export direction).** Phase 2.18 proposes
+a one-way reader from Git Notes; neither direction is shipped. A writer would
 emit Selvedge events back into `refs/notes/selvedge-intent`. The
 read direction is the load-bearing competitive defense; write
 adds two-product release-pacing entanglement (Selvedge's note

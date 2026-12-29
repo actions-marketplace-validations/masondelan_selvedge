@@ -6,6 +6,288 @@ Selvedge uses [semantic versioning](https://semver.org/).
 
 ---
 
+## [Unreleased]
+
+## [0.3.22]
+
+### Changed
+- Index prior-attempt candidate matching within the existing read snapshot
+  to reduce repeated scans of dense histories while preserving existing
+  storage, CLI and MCP behavior. Matched synthetic hosted benchmark (30 warm
+  samples) measured p95 of 55.899 → 16.804 ms at 1,000 events and 4,029.351 →
+  106.794 ms at 10,000 events. These are workload-specific measurements, not
+  production latency, model-token or billing claims.
+- Add the real wheel/sdist release preflight to the ordinary Python 3.12
+  test matrix. Document the optional Decision Lab exercise and refresh the
+  decision-memory comparison.
+
+### Fixed
+- Distinguish missing and ambiguous explicit supersession targets in Agent
+  Trace import diagnostics while retaining atomic rejection of invalid trails.
+- Filter a narrowly identified SDK 1.x malformed-request validation warning
+  without changing protocol errors or valid reads. This does not suppress all
+  logs or establish a blanket privacy guarantee.
+
+No new runtime dependencies, database migrations or MCP tools.
+
+## [0.3.21]
+
+### Fixed
+- Preserve `revisit_after`, `expires_when`, `constraint` and `stale_when`
+  through ordinary and collapsed Agent Trace export/import. An overdue
+  rejection stays visible in the receiving store's stale-decision report.
+- Preserve explicit supersession targets and per-event timestamps in native
+  Agent Trace transfers of complete, unambiguous decision trails into disjoint
+  receiver history. Reject malformed or overlapping linked trails atomically
+  instead of guessing which verdict to reopen. Older exports without target
+  identities cannot reconstruct the original links; this is not a general
+  merge-fidelity or authenticity guarantee.
+- Use durable URLs for package-description links that previously depended on
+  GitHub's repository-relative rendering.
+
+### Changed
+- Reject invalid release tags, stale source version pins and mismatched or
+  missing wheel/sdist metadata before the PyPI upload step.
+
+## [0.3.20]
+
+### Fixed
+- Recall standalone explicit reverts, including Git imports whose original
+  attempt was never recorded locally. Preserve the source ID and rationale,
+  exact confidence, pairing without duplicate closing rows, and targeted
+  supersession without reopening sibling verdicts.
+- Keep fuzzy lookup reads on the recall snapshot and avoid creating an
+  embeddings table when an index is missing, including read-only stores.
+
+### Added
+- Bounded prior-attempts integrity checks shared by CLI and MCP. The opt-in
+  CLI `--json-report` and MCP `output_format="report-v1"` expose a versioned
+  report with query status, event-only attempts, integrity and warnings.
+  Default CLI and MCP recall preserve legacy row keys and clean no-match
+  `[]` without verifying the chain. Explicit reports retain diagnostics even
+  on a no-match. Source event `metadata` is unchanged. See
+  `docs/recall-output.md` for the explicit contract.
+
+### Changed
+- Require MCP SDK 1.21.1 or later in the 1.x series; 2.x is still excluded.
+  Update any environment pin below 1.21.1 before upgrading Selvedge.
+
+## [0.3.19]
+
+### Added
+- Opt-in `SelvedgeStorage(path, read_only=True)` for existing compatible stores.
+  Construction checks the current migration ledger and required column shapes
+  without initialization or migration. Public mutation methods reject writes;
+  default writable construction is unchanged. Committed WAL remains visible,
+  with a separate transactional snapshot per storage session. SQLite can still
+  create or update sidecars: this is SQL read-only access, not filesystem
+  confinement or an authorization boundary. See the [library compatibility
+  contract](docs/library-read-only.md). No new dependency or MCP surface.
+
+## [0.3.18] - 2026-11-01
+
+### Changed
+- Make the GitHub review comment compact. Rejected and reverted approaches,
+  explicit revisions, superseded decisions and recorded constraints or
+  conditions come first, each led by its recorded reason, with one line of
+  routine metadata after it. Other recorded changes follow. The comment stays
+  within a new `budget` input (6,000 characters by default, 2,000–60,000),
+  links to the tracked store at the exact base commit, and counts events
+  omitted by the event limit and by the budget (and how many of those beyond
+  the limit are decision evidence), pointing to the job summary with stable
+  text so an unchanged report on a re-run leaves the comment untouched. The
+  summary keeps the longer per-event report. Base-only history,
+  exact base/head SHAs, literal escaping of stored text, unknown states and
+  "not evaluated" expiry labels are unchanged; no model calls or PR-head code
+  execution. Synthetic native GitHub runs verified comment creation,
+  unchanged reruns, refresh to no matching history and suppression on a fresh
+  no-history PR. See [validation receipts](docs/review-context.md#native-validation);
+  these runs do not establish human usefulness or native agent-hook activation.
+- Keep healthy GitHub review runs with no matching history quiet: retain the
+  job summary and refresh any existing Selvedge comment, but do not create a
+  new comment. Broken-chain reports remain visible and fail the run. Missing
+  history is still unknown, not approval.
+- Make lightweight local use a standing engineering rule. Add a focused core
+  audit and phased plan for better GitHub change review, one editor integration
+  and a shared library/CLI/MCP core. Remote services and smaller installation
+  options remain conditional work; no installation behavior changes here.
+- Describe CLI and MCP as routes to the same local store in the canonical
+  prompt and regenerated skill.
+
+### Added
+- A regression check that saves and retrieves the identical record across
+  isolated Python processes without site packages or socket access, protecting
+  the library's independence from integration dependencies.
+
+### Fixed
+- Make the sdist-content gate fail on build errors instead of skipping them.
+  Include the build frontend in development dependencies and use the installed
+  build backend so the content check does not require network access.
+
+### Distribution
+- Synchronize Python, plugin, npm and MCP Registry metadata at 0.3.18, and
+  refresh the bundled tool metadata from the live local server.
+- Retain Python 3.10 compatibility for this patch without changing the declared
+  floor. Python 3.10 is upstream end of life; use supported Python 3.11–3.14 for
+  new installations. Python 3.15 is not in the tested runtime matrix.
+- Update the CI setup-python dependency from 7.0.0 to 7.1.0. No new runtime
+  dependencies, migrations, MCP tools or default telemetry.
+
+## [0.3.17] - 2026-10-15
+
+### Added
+- `selvedge demo --mcp` checks the local stdio MCP server by saving a synthetic
+  rejection, restarting the server and retrieving the same record ID and content.
+  The disposable check supports JSON output, times out and cleans up its server
+  processes. It does not verify an agent client's configuration, activation or hooks.
+- `selvedge export --format markdown -o DECISIONS.md --check` checks a digest
+  against existing history without rewriting it or initializing/migrating the
+  store. Identical UTF-8 bytes exit 0 silently; stale/missing files exit 1 with
+  a unified diff, read errors exit 1 with guidance, and invalid arguments exit 2.
+  Diffs preserve tabs and carriage returns. Markdown files use deterministic
+  UTF-8/LF output. Check mode skips background
+  update and telemetry checks; other export formats keep their existing behavior.
+
+### Changed
+- Make product positioning and onboarding agent-agnostic. General setup and CLI
+  guidance lead with compatible MCP/CLI access; client presets and lifecycle
+  adapters remain optional integrations. Named examples remain supported.
+- Record agent-agnostic core behavior and documentation as a standing contributor
+  standard, with a protocol check covering custom clients sharing history with
+  the CLI. No storage, MCP tool, transport or adapter behavior changes.
+- Apply the easy-to-use, robust and developer-focused values across shared
+  engineering standards, with a dated review of upstream guidance.
+- Add Python 3.14 to CI, pin Actions to upstream commits, verify SQLite source
+  checksums and validate registry publication inputs before shell use.
+
+### Fixed
+- The MCP demo retains its deadline error when SDK shutdown raises a transport
+  exception during cancellation; failures before the deadline keep their own
+  error classification. JSON version guidance distinguishes the installed
+  Selvedge package from the version reported in the MCP handshake.
+- Both demo modes skip the parent CLI's background update check and opt-in
+  telemetry, preserving their promise not to modify user-global state.
+- `selvedge log` and `selvedge changeset` render user data (entity paths,
+  reasoning, agent, project, changeset ids, error text) literally. Values such
+  as `[/x]` no longer raise a Rich `MarkupError`; `log` previously exited 1
+  after the event was already stored, inviting a duplicate retry. `--json`
+  output is unchanged.
+- Human-readable `blame` labels explicit rejections as rejected, and Markdown
+  exports put them under "Considered and rejected" instead of "Tried and
+  reverted." Reopened copy now covers both kinds. Existing JSON status/phase
+  values, stored events and supersession behavior are unchanged.
+- Correct the coding-agent guide's change-type list, canonical prompt link and
+  measured MCP footprint. Update the planned Git AI reader's notes reference
+  to the upstream v3 namespace; the reader remains unimplemented.
+
+### Distribution
+
+- Synchronize Python, plugin, npm and MCP Registry versions at 0.3.17 and refresh
+  the Smithery bundle metadata from the live server. No new runtime dependencies,
+  migrations, MCP tools or default telemetry. Additional regression coverage
+  exercises literal output, rejection labels, protocol restart and digest drift.
+- Retain Python 3.10 compatibility for this patch release. Python 3.10 reached
+  upstream end of life on October 1, 2026; use tested, supported Python 3.11–3.14
+  for new installations. See [Python runtime status](https://devguide.python.org/versions/).
+- Clarify local MCP trust boundaries, provider-visible retrieved context and
+  optional network data flows in the security guidance.
+
+---
+
+## [0.3.16] - 2026-10-01
+
+### Added
+
+- Optional `selvedge doctor --agent CLIENT` checks for the six supported clients' project hook configuration, shell executable availability and bypass setting. Missing or customized entries include next steps; configuration presence is explicitly separate from unverified client activation. Existing doctor output shape and default checks are preserved.
+- Read-only `selvedge ledger` with actor/session attribution, explicit cross-agent
+  revisions, full-population counts and snapshot chain verification.
+- Optional `actions/review-context` PR comments from publication-approved base
+  history, with touched-file filtering, bounded rendering and idempotent updates.
+- Matched rejected-path injection pilot and explicit repeat-failure scoring:
+  24 completed synthetic trials, 4/6 eligible repeats without memory versus 0/6
+  with injected records. Stale/unrelated controls passed; no general superiority claim.
+
+### Fixed
+
+- Source-package hygiene coverage now includes the already-shipped agent hook guide.
+
+### Distribution
+
+- Synchronized Python, plugin, npm and registry pins. No new runtime dependencies,
+  migrations, MCP tools or default telemetry. New tests cover read-only ledger
+  snapshots, PR trust boundaries, repeat-failure scoring and client diagnostics.
+
+---
+
+## [0.3.15] - 2026-09-25
+
+### Added
+
+- Native lifecycle adapters and preserving setup merges for Codex, Cursor, VS Code Copilot Local, Gemini CLI and Windsurf/Cascade. Codex, Cursor, Copilot Local and Gemini receive bounded startup context and advisory compaction notifications. Windsurf/Cascade receives edit and command checks; its protocol does not provide the other two events.
+- `selvedge-hook --agent` dispatch, native response formats, multi-file patch and replacement handling, and subprocess/configuration regression coverage. Review and trust hooks in each client after setup; installation alone does not prove execution. See [agent hooks](docs/agent-hooks.md) for scope and validation limits.
+- Reproducible synthetic decision-memory pilot with four conditions, changed/irrelevant-memory controls, all 48 measured results and sanitized traces. No claim of superiority over files, native memory or competing products.
+
+### Changed
+
+- `--skip-enforcement-hook` skips lifecycle hooks for every setup target while preserving MCP/instruction setup. Customized or malformed hook files are not overwritten, including with `--force`.
+- Consistent decision-memory product descriptions and practical onboarding/evaluation links.
+- No new dependencies, migrations, MCP tools or default telemetry. Additional tests cover five distinct client protocols and configuration preservation.
+
+---
+
+## [0.3.14] - 2026-09-12
+
+### Fixed
+
+- MCP `prior_attempts` accepts an explicit `window_minutes=10080`, matching the documented seven-day default. Its time-window ceiling is now 10,080 minutes rather than the unrelated 1,000-result pagination limit. Values from 1 through 10,080 are accepted; pagination limits remain capped at 1,000. Protocol regression tests cover schema bounds, omitted versus explicit defaults, invalid bounds, and an implicit reversal more than 1,000 minutes later ([#47](https://github.com/masondelan/selvedge/pull/47)).
+
+### Distribution
+
+- Refreshed bundled tool metadata and synchronized the Python, plugin, npm and MCP Registry version pins. The npm maintainer notes now distinguish its package version from the Python `pypiVersion` pin.
+- No new dependencies, migrations, MCP tools or default telemetry.
+
+---
+
+## [0.3.13] - 2026-09-12
+
+### Fixed
+
+- Session-start summaries retain expired/manual-review labels and their explanations in both review and rejection sections, matching by event ID rather than borrowing a sibling decision’s status. Conditions trigger review, never an automatic change of verdict.
+
+- **`get_stale_decisions` skips events later re-opened by `supersede`**
+  ([#43](https://github.com/masondelan/selvedge/pull/43)). SessionStart section 1 ("Decisions due for a revisit") reads
+  that method, so a superseded reject/revert whose `expires_when` had
+  fired, `revisit_after` was due, or `stale_when` had matched still
+  appeared as a live revisit nudge. The filter mirrors `log_supersede` /
+  `prior_attempts` issue #30: an explicit `supersedes == E.id` link, or an
+  id-less supersede auto-linking at most the latest prior removal on that
+  path — not a path+time "any later supersede on this entity" cut, which
+  would hide an untargeted same-path sibling. Expired-but-not-superseded
+  still surfaces; closing the loop remains an explicit `supersede`.
+  PreToolUse and `get_decision_status` retain their existing supersession behavior.
+
+### Documentation
+
+- Added a feedback intake and publishing review process, a product-feedback issue form, and a guide to correcting mistaken rejections with the existing `supersede` operation. No new dependencies, migrations, MCP tools or default telemetry.
+
+---
+
+## [0.3.12] - 2026-09-12
+
+### Added
+- Explicit, repeatable `setup --agent` selection for Codex, Claude Code, Cursor, Copilot, Gemini CLI and Windsurf. Codex gets project TOML + AGENTS.md; Gemini and Windsurf get native MCP configuration and instructions.
+- `selvedge demo [--json]`: record a rejected approach, retrieve it from a new storage connection, and clean up the temporary database without touching project state.
+
+### Fixed
+- Copilot setup now installs its actual VS Code MCP registry entry using `servers` and `type: stdio`.
+- Status recognizes Codex TOML and Copilot JSON instead of incorrectly suggesting setup again.
+- `setup --yes` honors confirmations with or without `--non-interactive`.
+
+### Changed
+- Setup gives a concrete restart and first-decision prompt. Codex TOML writes preserve existing text and reject conflicting or unsafe edits, including with `--force`.
+- Quickstart distinguishes common MCP support from Claude Code lifecycle hooks. No new dependencies, MCP tools, migrations, or default telemetry.
+
+
 ## [0.3.11] — 2026-08-29
 
 **Abandoned alternatives are first-class, and the log can prove itself.** The
@@ -871,7 +1153,8 @@ brand-defining release.
 - **`rename_from` parameter on `log_change`.** With `change_type="rename"`,
   records the dual-event rename pattern — a `rename` event on the old path
   plus a `create` event on the new path with `metadata.renamed_from` set —
-  so blame / diff / `prior_attempts` on the new path keep the history.
+  the reference is visible on the new path; query the old path separately
+  for its history. (Clarified: these reads do not automatically follow renames.)
   Rename is a `log_change` parameter, **not** a new tool, keeping the v0.3.7
   surface at +1. A worked rename example is in the `log_change` docstring.
 - **`selvedge migrate-paths` — one-shot entity-path backfill.** Re-

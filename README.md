@@ -1,9 +1,11 @@
 <p align="center">
-  <img src="docs/wordmark.svg" alt="selvedge" width="480">
+  <img src="https://raw.githubusercontent.com/masondelan/selvedge/main/docs/wordmark.svg" alt="selvedge" width="480">
 </p>
 
 <p align="center">
   <a href="https://selvedge.sh"><strong>selvedge.sh</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://devhunt.org/tool/selvedge"><strong>DevHunt</strong></a>
   &nbsp;·&nbsp;
   <a href="https://pypi.org/project/selvedge/"><strong>PyPI</strong></a>
   &nbsp;·&nbsp;
@@ -13,299 +15,355 @@
 <p align="center">
   <a href="https://github.com/masondelan/selvedge/actions/workflows/test.yml"><img src="https://github.com/masondelan/selvedge/actions/workflows/test.yml/badge.svg" alt="Tests"></a>
   <a href="https://pypi.org/project/selvedge/"><img src="https://img.shields.io/pypi/v/selvedge?cacheSeconds=3600" alt="PyPI"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
+  <a href="https://github.com/masondelan/selvedge/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
 </p>
 
 <!-- mcp-name: io.github.masondelan/selvedge -->
 
-**Long-term memory for AI-coded codebases — including what was already
-tried and rejected.**
+**Persistent decision memory for AI agents.**
 
-Line attribution tells you who wrote something. Selvedge tells your agent
-what *not* to write next: the approaches this codebase already tried,
-reverted, and why. It's a `git blame` for AI agents, for the *why* rather
-than which model touched which line — captured live, by the agent, as the
-change happens, so nothing downstream has to guess at it.
+Save why you chose an approach, what you rejected, and what would change your
+mind. Retrieve that context in the next coding session, using a function,
+database column, API route or dependency as the lookup key.
 
-Selvedge is a local MCP server. AI coding agents (Claude Code, Cursor,
-Copilot) call it as they work to log structured change events with
-reasoning. Your data stays in a SQLite file under `.selvedge/` next to
-your code.
+Selvedge is for anyone using a compatible agent. Connect through local MCP
+over stdio, or use the CLI from an agent with shell access. Decisions stay in
+the same SQLite store in `.selvedge/` when you switch tools.
+No hosted account is required; core storage and retrieval make no LLM calls.
 
-**Local-first by default, team-server by choice, zero-LLM always.**
+**See what survives a restart.** In the synthetic `selvedge demo --mcp` run,
+Selvedge saves a decision rejecting plaintext API-key storage in `users.api_key`,
+then retrieves the same reason from a fresh local MCP server process. Excerpt:
 
----
-
-Six months ago, your AI agent added a column called `user_tier_v2`. You don't
-know why. `git blame` points to a commit from `claude-code` with a generated
-message that says "Update schema." The session that made the change is long
-gone — and so is the prompt that produced it.
-
-With Selvedge, you run this instead:
-
-```bash
-$ selvedge blame user_tier_v2
-
-  user_tier_v2
-  Changed     2025-10-14 09:31:02
-  Agent       claude-code
-  Commit      3e7a991
-  Reasoning   User asked to add a grandfathering flag for legacy free-tier
-              users during the pricing migration. Stores the original tier
-              so we can backfill discounts without touching billing history.
+```text
+One decision. Two local MCP server processes.
+[…]
+PASS · rejected · confidence: exact
 ```
 
-That reasoning was **captured by the agent in the moment** — written into
-Selvedge from the same context that produced the change. Not inferred from
-the diff afterward by a second LLM. Not a hand-typed commit message.
+**Try a changed decision.** The [Decision Lab](https://github.com/masondelan/selvedge/blob/main/examples/decision-lab/README.md) lets you
+check whether a changed export requirement is implemented without breaking
+existing behavior. The basic exercise runs offline.
 
----
+[**Get started**](#quickstart) · [Documentation](https://selvedge.sh/start/what-is-selvedge/) · [Agent compatibility](https://selvedge.sh/reference/compatibility/)
 
-<!-- DEMO GIF
-     Record a 30–45 second terminal session showing:
-     1. `selvedge status`  →  shows N total events
-     2. `selvedge blame payments.amount`  →  full output with reasoning
-     3. `selvedge diff users --since 30d`  →  table of recent changes
-     4. `selvedge search "stripe"`  →  filtered results
-     Use `vhs` (https://github.com/charmbracelet/vhs) or Asciinema.
-     Replace this comment block with: ![Selvedge demo](docs/demo.gif)
--->
+```bash
+uv tool install --upgrade selvedge
+selvedge demo
+```
 
----
+Requires [uv](https://docs.astral.sh/uv/getting-started/installation/) and Python.
+Python 3.11–3.14 is recommended; Python 3.10 remains compatible but is end of life.
+The demo uses a temporary database. Follow the [quickstart](#quickstart)
+to connect your agent to a real project.
+
+Use `selvedge demo --mcp` to save through a local stdio MCP server, restart it
+and retrieve the same record. Add `--json` for the checked IDs and versions.
+This tests the Python installation running Selvedge with disposable data;
+your agent's configuration, activation and hooks still need a separate check.
 
 ## Who Selvedge is for
 
-Selvedge has two audiences. Same tool, same `pip install`, same SQLite
-file under `.selvedge/`. Different scale of pain.
-
-**Teams running long-term, AI-coded codebases.**
-When the project is big enough that you (or someone else) will touch it
-again in six months, twelve months, three years — but most of it was written
-by an agent whose context evaporated the day each PR shipped. `git blame`
-tells you what changed. Selvedge tells you *why* — even after the agent
-session, the prompt template, the developer who asked for it, and the model
-version are all long gone. This is the original use case: production
-codebases, schema decisions, migrations, dependency changes that need an
-audit trail that survives turnover.
-
-**Solo developers using Claude Code on everyday projects.**
-Side projects, weekend builds, the small internal tool you keep poking at.
-You don't need enterprise governance — you just need to remember why you (or
-your agent) did the thing you did yesterday, last week, last sprint. Run
-`selvedge init` once. Add four lines to your `CLAUDE.md`. From then on,
-`selvedge blame` is muscle memory — a way to talk to your past self when
-your past self was an LLM.
-
-If you've ever come back to your own AI-built project and thought "what was
-this *for* again?", Selvedge is the missing piece.
-
----
+- **Solo developers** returning to a project after the original conversation is gone.
+- **Teams** that need to pass recorded decisions between sessions and coding tools.
 
 ## The problem
 
-Human-written code leaks intent everywhere — commit messages, PR descriptions,
-inline comments, the Slack thread that preceded it. AI-written code doesn't.
-The agent has perfect clarity about why it made each decision, but that
-context lives in the prompt and evaporates when the conversation ends.
+Code shows the chosen approach. It may leave out the constraint that shaped it
+or the alternative you ruled out. Selvedge gives those explanations a place in
+the project and tools to retrieve them before the next edit.
 
-Six months later, your team is debugging a schema decision with no trail.
-`git blame` tells you *what* changed and *when*. It can't tell you *why*.
-
-**Selvedge captures the why — live, by the agent itself, as the change is
-made.** The diff is git's job. The why is Selvedge's.
+Only explicitly saved decisions can be recalled. A saved explanation is an
+account supplied by a person or agent; Selvedge does not verify that it is true
+or guarantee that an agent will consult it. [Verify one decision across two
+sessions](https://selvedge.sh/guides/verify-first-decision/) to test your setup.
 
 ---
 
-## What's new in v0.3.11
+## What's new in v0.3.22
 
-**Abandoned alternatives are first-class, and the log can prove itself.**
+**Faster prior-attempt lookup in dense decision histories.** The storage
+implementation indexes candidate matching within its existing read snapshot
+rather than repeatedly scanning the same history. The CLI and MCP retain their
+existing output contracts. In a matched synthetic hosted benchmark, 30 warm
+samples showed p95 lookup time reductions from 55.899 to 16.804 ms at 1,000
+events and from 4,029.351 to 106.794 ms at 10,000 events. These are workload-
+specific measurements, not production latency, model-token or billing claims.
 
-**Rejections and reverts are now stated outcomes, not inferences.**
-`change_type="reject"` records "we considered this and decided against it"
-without writing the change — the counterpart to `revert` for paths never
-taken. `prior_attempts` reads both as a new `confidence: "exact"` tier; the
-old proximity heuristic drops to tiebreaker. And the `expires_when` column
-that shipped dormant in v0.3.8 gets its evaluator: a closed, machine-checkable
-grammar — `library:NAME>=VERSION`, `entity:PATH:changes`, `date:ISO`,
-`manual:LABEL` — validated at write time, evaluated locally by
-`selvedge stale` with no network and no LLM. A rejection stored with the
-condition that would invalidate it is a decision that knows when to die.
+Agent Trace import distinguishes missing supersession targets from ambiguous
+ones while retaining atomic rejection of invalid trails. The SDK 1.x server
+also filters a narrowly identified malformed-request validation warning; this
+does not suppress all logs or establish a blanket privacy guarantee.
+No new runtime dependencies, database migrations or MCP tools.
 
-**The event log is now tamper-evident.** Every logged event gets a SHA-256
-chain record in a sidecar table, same transaction, over every field except the
-late-bound `git_commit` (git already witnesses that one). Two new
-`selvedge verify` checks: `chain_intact` fails hard when a chained row was
-edited, deleted, or reordered out-of-band — the check names the exact sequence
-number — and `chain_coverage` warns (never fails) about rows that predate the
-chain. Legitimate operations append boundary records instead of breaking the
-chain, so `migrate-paths` and a destructive-gated prune verify clean while a
-silent `sqlite3` edit does not. `selvedge verify --json` publishes the
-attestation manifest. Honest scope, stated in the module itself: this detects
-casual and accidental modification and produces an independently verifiable
-export; it is not proof against a motivated local attacker.
-
-**Also:** the PreCompact reminder now distinguishes "edited with no log" from
-"log exists but was truncated," and both hook surfaces have their determinism
-pinned byte-for-byte in tests; capture-time nudges suggest recording the
-invalidating condition when a reject/revert lands without one;
-`selvedge supersede` gains `-d/--diff`, `--revisit-after`, and
-`--expires-when` (#31); and an id-less supersede no longer re-opens every
-earlier revert on the path (#30). Tests 984 → 1114.
+**Independent automated smoke test (December 28, 2026, 18:51 UTC).**
+[AddonAudit's report](https://addonaudit.com/addon/io-github-masondelan-selvedge/)
+records all eight checks passing for the published PyPI package `selvedge==0.3.22`.
+In its network-disabled sandbox, without credentials, the MCP handshake completed
+in 1,124 ms, eight tools were listed, and three separate no-argument read-only
+tool calls (`history`, `prior_attempts`, `stale_decisions`) answered without errors.
+See the [raw audit results](https://addonaudit.com/audits/io-github-masondelan-selvedge.json).
+This is a dated automated smoke test, not a security certification, a guarantee
+of correct decision recall on seeded data, or evidence of agent edits.
 
 ---
 
-## What's new in v0.3.10
+## What's new in v0.3.21
 
-**The memory comes to the agent, and the store gets its dials.** Two themes,
-shipped together because the config half is what the rest needed to read
-settings from.
+**Preserve more decision state when transferring Agent Trace records.**
+Ordinary and collapsed Agent Trace export/import now retain
+`revisit_after`, `expires_when`, `constraint` and `stale_when`. An overdue
+rejection remains visible in the receiving store's stale-decision report.
 
-**Delivery.** Selvedge already blocked re-edits of reverted entities. What was
-missing was delivery when there is nothing to veto. Two new hooks:
+Native transfers of complete, unambiguous decision trails into disjoint receiver
+history now preserve explicit supersession targets and per-event times in
+collapsed exports. Malformed or overlapping linked trails fail without writes
+instead of reopening a different verdict. Older exports without the target IDs
+cannot reconstruct those links; this is not arbitrary merge fidelity or proof
+that the supplied records are authentic. See the [Agent Trace contract](https://github.com/masondelan/selvedge/blob/main/docs/agent-trace-interop.md#explicit-supersession-and-collapsed-timestamps).
 
-- **SessionStart** injects a compact digest as a session begins — decisions due
-  for a revisit, entities that were tried and reverted, recent changesets.
-- **PreCompact** fires just before context compaction destroys this session's
-  reasoning and names the watched entities you edited but never logged.
-
-Both are quiet when they have nothing to say, size-capped, read-only, and
-templated. Neither can block anything — PreCompact deliberately declines the
-veto the hook API offers it. This is the answer to a measured failure mode:
-"Delivery, Not Storage" (arXiv:2607.20972) recorded a pull-model memory tool
-going unused entirely (zero voluntary memory operations across 114 turns
-against a pre-seeded store) while deterministic injection landed every time.
-
-**`selvedge export --format markdown`** renders the store as a reviewable
-digest to commit next to it, so captured intent shows up in a pull request
-instead of hiding inside a binary. Deterministic — regenerating with no new
-events is a zero-line diff.
-
-**Config.** `.selvedge/config.toml` is now first-class, with a canonical
-precedence chain that `selvedge doctor` prints per setting. It brings:
-
-- **`selvedge prune --include-events`** — the first path that can delete
-  captured reasoning, so it needs *both* a confirmation and
-  `SELVEDGE_DESTRUCTIVE=1`. Neither alone is enough, because `--yes` in a cron
-  entry defeats a prompt and a shell profile defeats an env var. Events
-  retention defaults to never.
-- **Event-size bounds** (`diff_bytes`, `reasoning_bytes`) that truncate loudly
-  — a marker in the text, a warning at write time, a count in `selvedge stats`.
-- **Secret-shape warnings** at `log_change`, extendable via
-  `redaction_patterns`, plus a `doctor` row that scans what's already stored.
-  Warn, never reject.
-
-**Also:** five review issues closed. The enforcement hook's allow path is
-**40% faster** (33.6 ms → 20.1 ms per gated call) and `SELVEDGE_HOOK_DISABLE=1`
-finally short-circuits before the imports it was documented to skip;
-`log_change` no longer discards `revisit_after` / `constraint` / `stale_when`
-on renames and supersedes; the CLI's `--json` and the MCP tools now return
-identical structures; and the Docker image no longer ships the maintainer's
-own database. Tests 826 → 984.
-
----
+Package-description links now use durable URLs instead of repository-relative
+paths. The publishing workflow checks the release tag, source versions and
+built package metadata before uploading to PyPI.
 
 ---
 
 ## Where Selvedge fits
 
 <p align="center">
-  <img src="docs/ecosystem.svg" alt="Where Selvedge fits in the broader AI-coded-codebase tooling stack" width="720">
+  <a href="https://selvedge.sh/start/how-it-works/">
+    <img src="https://raw.githubusercontent.com/masondelan/selvedge/main/docs/ecosystem.svg" alt="An agent saves a decision through MCP or CLI. Selvedge stores its reason and rejected alternatives locally. A later session retrieves the record before editing. Git, code review and observability keep their existing roles." width="800">
+  </a>
 </p>
 
-AI agents call Selvedge as they work. Selvedge captures the *why*
-into a durable, queryable store and emits it back out — as
-[Agent Trace](https://agent-trace.dev/) records for
-cross-tool readers, as observability metadata that links into
-Sentry/Datadog stack traces, and as compliance artifacts for SOC 2
-and EU AI Act audits.
+1. **Save a decision.** You or your coding agent record a choice, its reason,
+   and any rejected approaches through MCP or the CLI.
+2. **Keep it with the project.** Selvedge stores the record in local SQLite,
+   keyed to the function, column, route or other entity it concerns.
+3. **Recall it before the next edit.** A later session queries the same store
+   and checks whether the earlier constraint still applies.
 
-Selvedge does **not** replace `git` (line-level what/when), PR review
-tools (review-time quality), agent observability (LLM call traces),
-or general-purpose code-host AI features. It sits between them — the
-provenance-as-first-class-citizen layer that everything else
-references.
+Git keeps the code history; review tools check changes; observability shows
+runtime behavior. Selvedge adds the recorded reasons behind decisions.
+[How it works](https://selvedge.sh/start/how-it-works/) ·
+[Agent Trace interchange](https://github.com/masondelan/selvedge/blob/main/docs/agent-trace-interop.md)
 
 ---
 
 ## How Selvedge compares
 
-There's a fast-growing "git blame for AI agents" category. Here's where
-Selvedge fits — and where it deliberately doesn't.
+Choose the simplest memory mechanism that fits your workflow:
 
-|  | Rejected paths | Reasoning source | Granularity | Mechanism | Grouping | Storage |
-|---|---|---|---|---|---|---|
-| **Selvedge** | **Queryable** — `prior_attempts` returns tried → reverted → re-opened | **Captured live**, by the agent in the same context that produced the change | **Entity** — DB column, table, env var, dep, API route, function | **MCP server** — agent calls it as work happens | **Changesets** — named feature/task slugs across many entities | SQLite, zero deps |
-| [OpenLore](https://github.com/clay-good/OpenLore) | Purged — `rejected` is an inactive status, dropped from the queryable store after each decision sync (the annotation survives in the synced spec markdown) | **Derived** — tree-sitter static analysis of code state, plus commit-gated decision notes | AST node (18 languages + 12 IaC) | MCP server — one-time index + commit-time certificates | Call-graph edges | SQLite graph in `.openlore/` |
-| [AgentDiff (sunilmallya)](https://github.com/sunilmallya/agentdiff) | None | **Inferred post-hoc** by Claude Haiku from the diff at session end | Line | Claude Code lifecycle hooks → local daemon | Session/task | JSONL on disk |
-| [AgentDiff (codeprakhar25)](https://github.com/codeprakhar25/agentdiff) | None | ed25519-signed cross-agent provenance | Line | Per-agent editor hooks + git hooks (sign at commit) | None | Signed traces in git refs |
-| [Origin](https://github.com/opsworks-co/origin-cli) | None — `rework` flags reverted AI code post-hoc, without rationale | Prompt receipts, captured live per turn | Line | Agent lifecycle hooks + git post-commit hook | None | Git notes + sessions branch |
-| [Git AI](https://github.com/git-ai-project/git-ai) | None | Attribution metadata | Line | **Agent-invoked checkpoint** → Git notes at commit | None | Git notes |
-| [BlamePrompt](https://github.com/Ekaanth/blameprompt) | None | Prompt receipts — prompt, cost, tools; no stated rationale | Line | Agent-lifecycle hooks + post-commit hook | None | Git notes |
+| Need | Useful starting point | What Selvedge adds |
+| --- | --- | --- |
+| Standing project rules | Maintained agent instruction files | Queryable decisions attached to particular entities |
+| Reviewed architecture choices | Architecture decision records (ADRs) | Structured outcomes, rejected approaches and revisit signals |
+| Who changed a line and when | Git history and attribution tools | The stated reason and earlier approaches for an entity |
+| Carry recorded decisions into another session or client | Shared project documentation | MCP and CLI retrieval from the same local database |
 
-**Why "rejected paths" matter — the one that isn't copyable.** The expensive
-failure isn't forgetting why a column exists. It's an agent confidently
-re-implementing something the team already killed for a good reason, six
-months after everyone who knew that left the context window. None of the
-line-attribution tools above surface rejected paths at all, and it isn't a
-feature gap they can close in a release — a line-oriented store has no notion
-of an entity that persisted across a try → revert → retry cycle. See
-[`docs/demos/prior-attempts.md`](docs/demos/prior-attempts.md).
+These approaches can be used together. If you also need a dedicated tool,
+compare the workflows each project documents:
 
-**Why determinism matters.** Selvedge's reasoning is the agent's own intent,
-written from the same context window that produced the change. There is no
-model anywhere in the storage or retrieval path, so the same query returns the
-same answer today and in two years, across model versions. Tools that infer
-reasoning post-hoc are running a second LLM that never saw the original
-prompt: what it produces is paraphrase, and re-running it can produce
-different categories for the same change. As a Hacker News commenter put it
-about a competing approach, *"grep won't find your commit because you rejected
-'oauth-library'… unless there is deterministic enforcement"*
-([0x457](https://news.ycombinator.com/item?id=47354263)).
+| Tool | Useful starting point for |
+| --- | --- |
+| [PROJECTMEM](https://github.com/riponcm/projectmem/blob/v0.3.8/README.md) | A local typed log of attempts, decisions and project history, with stale-context warnings |
+| [Repowise](https://github.com/repowise-dev/repowise/blob/v0.65.0/docs/layers/DECISIONS.md) | A code graph connecting decisions, alternatives and evidence to governed files |
+| [Entire CLI](https://github.com/entireio/cli/blob/v0.14.1/README.md) + [Entire Brain](https://github.com/entireio/entire-brain/blob/v0.6.0/README.md) | Session checkpoints and durable facts, including earlier attempts and their outcomes |
+| [AsDecided](https://github.com/asdecided/core/blob/afc99a024535b068cbbae3f61387f20c67f592e0/docs/federation.md) | Versioned Markdown decisions and explicitly pinned federation across independently owned corpora |
+| [OpenLore](https://github.com/clay-good/OpenLore/blob/77eefd612802c51cb4ee01de2791df9a8e9adf46/README.md) | A graph linking code, tests and decisions, with symbol staleness and decision lifecycle records (including some rejection history) |
+| [Archgate](https://github.com/archgate/cli/blob/v0.63.1/README.md) | Architecture decision records with executable repository checks |
+| [Graphiti](https://github.com/getzep/graphiti/blob/v1.0.1/README.md) / [CodeRabbit](https://docs.coderabbit.ai/pr-reviews/review-instructions) | Temporal knowledge graphs / pull request review instructions and contextual checks, respectively |
 
-Determinism alone is no longer a separator — OpenLore is deterministic-native
-too, and says so. The compound that separates is **append-only testimony**:
-reasoning the agent wrote itself, kept in a store where a rejection is a
-first-class record rather than an inactive status to be swept up.
+Choose Selvedge when you want to record the stated reason, rejected or reverted
+approaches and explicit conditions for revisiting a specific code entity, then
+query those records from different agent clients through MCP or the CLI.
+In v0.3.22, the local SQLite store and ordinary retrieval need no account or LLM
+calls; connected agents may still send retrieved context to their model
+providers. Agent Trace interchange preserves supported decision metadata,
+subject to its documented field mapping and validation limits.
 
-**Why "entity-level" matters.** Most tools attribute *lines*. Selvedge
-attributes *things you actually search for*: `users.email`,
-`env/STRIPE_SECRET_KEY`, `api/v1/checkout`, `deps/stripe`. The first
-question after `git blame` is usually *"what's the history of this column"*,
-not *"what's the history of lines 40–48 of users.py"*.
+The table summarizes source-documented capabilities reviewed December 24, 2026
+(Pacific time), not measured relative performance or an exhaustive feature
+checklist. See [decision-memory tools compared](https://selvedge.sh/compare/decision-memory-tools/),
+[codebase-memory tools](https://selvedge.sh/compare/codebase-memory-mcp-servers/)
+and [instructions versus ADRs versus decision memory](https://selvedge.sh/compare/instructions-and-adrs/)
+for selection criteria and limitations.
 
-**Why "captured live" matters.** Not a differentiator on its own — every tool
-here claims some flavour of it — but it's the *mechanism* that makes the
-reasoning trustworthy. Writing at the moment of the change, from the context
-that produced it, is the reason there's no second model in the path to
-hallucinate an explanation. An empty `reasoning` field is itself an honest
-signal: the agent didn't have one.
+**Why entity history matters.** `users.email`, `env/STRIPE_SECRET_KEY`,
+`api/v1/checkout` and `deps/stripe` remain useful query targets when their code
+moves. Explicit rejection and superseding records let a later session inspect
+what was tried and whether the original constraint still applies.
 
-<sub>Comparison current as of 2026-08-05; OpenLore at v2.1.8 / 265★,
-verified against its source. Corrections welcome as an issue.</sub>
+**Why capture time matters.** Recording a reason while the context is available
+can preserve information a diff does not contain. It does not make the reason
+infallible. Retrieval uses stored records; the coding agent remains responsible
+for checking applicability and testing its change.
 
-**Why "changesets" matter.** A Stripe billing rollout touches the `users`
-table, two new env vars, three new API routes, one dependency, and four
-functions across the codebase. Tag every event with `changeset:add-stripe-billing`
-and you can pull the entire scope back later — even if the original PR was
-broken into eight smaller ones over a month.
+**Why changesets matter.** Tag events with a shared changeset such as
+`add-stripe-billing` to retrieve a task's decisions across tables, environment
+variables, routes and functions.
 
-**Selvedge ↔ Agent Trace.** [Agent Trace](https://agent-trace.dev/) is an
-open AI code-attribution wire format published by Cursor (RFC, Jan 2026). Its
-original GitHub home went 404 in August 2026 and the multi-vendor momentum
-behind it has faded, but the spec and schema still resolve at agent-trace.dev,
-frozen at v0.1.0. Since **v0.3.9**, `selvedge export --format agent-trace`
-emits Agent Trace v0.1.0 records and `selvedge import --format agent-trace`
-reads them back — a portable, documented interchange format for file/line AI
-attribution, with reasoning and entity-level provenance carried in each
-record's `dev.selvedge` metadata. The mapping is in
-[`docs/agent-trace-interop.md`](docs/agent-trace-interop.md); Selvedge vendors
-the schema and has no runtime dependency on the upstream project.
+**Agent Trace interchange.** `selvedge export --format agent-trace` and
+`selvedge import --format agent-trace` exchange Agent Trace v0.1.0 records.
+Reasoning and entity history travel in the `dev.selvedge` metadata.
+The [mapping and limits](https://github.com/masondelan/selvedge/blob/main/docs/agent-trace-interop.md) document the format;
+Selvedge vendors the schema and has no runtime dependency on the upstream project.
 
 ---
 
 ## Quickstart
 
-### Claude Code — install the plugin (recommended)
+### Connect your agent
+
+With [uv](https://docs.astral.sh/uv/getting-started/installation/) installed:
+
+```bash
+uv tool install --upgrade selvedge
+selvedge demo
+cd your-project
+selvedge setup
+```
+
+Setup detects supported clients. To select a preset explicitly, use
+`--agent` with `claude-code`, `codex`, `copilot`, `cursor`, `gemini` or `windsurf`;
+repeat the flag for multiple clients. These presets are conveniences, not a
+compatibility limit. For another agent with local stdio MCP support, follow
+[manual setup](#works-with-any-mcp-client). Agents with shell access can use the CLI.
+Prefer pip? Use `python -m pip install --upgrade selvedge` in a virtual environment.
+The `selvedge-server` executable must be on your editor's PATH; launch the editor
+from that environment or use the executable's absolute path in its MCP config.
+
+Setup asks before changing files, backs up existing content, installs MCP and
+agent instructions, initializes the project, and offers a Git post-commit hook.
+Configuration files and lifecycle hooks vary by client. See the
+[compatibility guide](https://selvedge.sh/reference/compatibility/) for preset
+paths, activation requirements and limitations.
+
+Restart your agent in the project and approve Selvedge's tools if prompted.
+Follow your client's project-trust requirements. Ask the agent:
+
+> Use Selvedge to record one real approach we considered and rejected in this project.
+> Include the entity, why, and what would change our mind. Do not invent a decision.
+> Show the saved entity path and record ID.
+
+Start a new session and look up the same entity to verify that the decision carries
+forward. Follow the [first-decision verification guide](https://selvedge.sh/guides/verify-first-decision/)
+and [cross-agent handoff guide](https://selvedge.sh/guides/share-memory-between-agents/)
+for observable checks. MCP access does not automatically capture every decision: the installed
+instructions guide the agent to use it. Native lifecycle adapters cover supported client events; startup delivery,
+watched-edit checks and compaction notifications vary by harness. See the
+[agent hook guide](https://github.com/masondelan/selvedge/blob/main/docs/agent-hooks.md) before enabling them.
+
+For CI bootstrap or `devcontainer.json` `postCreateCommand`:
+```bash
+selvedge setup --non-interactive --yes
+```
+
+**Verify the wiring** — open a second terminal in the same project:
+
+```bash
+selvedge watch
+```
+
+Make any change in your AI tool — add a column, rename a function, add an
+env var. `selvedge watch` should print the new event within a second of
+the agent calling `log_change`. If nothing arrives, run `selvedge doctor`
+for a single-command health check that tells you which step is silently
+broken.
+
+**Query your history:**
+
+```bash
+selvedge status                        # recent activity + missing-commit count
+selvedge diff users                    # all changes to the users table
+selvedge diff users.email              # changes to a specific column
+selvedge blame payments.amount         # what changed last and why
+selvedge history --since 30d           # last 30 days of changes
+selvedge history --since 15m           # last 15 minutes ('m' = minutes)
+selvedge changeset add-stripe-billing  # all events for a feature/task
+selvedge search "stripe"               # full-text search
+selvedge stats                         # observed tool calls and explanation quality
+selvedge import migrations/            # backfill from migration files
+selvedge export --format csv           # dump history to CSV
+```
+
+<details>
+<summary><b>Manual install</b> — if you'd rather wire it up yourself</summary>
+
+If you don't want to run the wizard, the four manual steps it automates:
+
+**1. Initialize in your project**
+
+```bash
+cd your-project
+selvedge init
+```
+
+**2. Register the MCP server**
+
+Configure your client to launch `selvedge-server` as a local stdio MCP server.
+Use its absolute path if it is not on the client's PATH, and set `SELVEDGE_DB`
+to the project database if the client starts outside your project. Configuration
+syntax varies; see [connection examples](#works-with-any-mcp-client).
+
+**3. Tell your agent to use it**
+
+```bash
+selvedge prompt --install path/to/agent-instructions.md
+```
+
+Replace `path/to/agent-instructions.md` with the actual file your client reads — the block
+itself is identical across clients:
+
+| Client | Prompt file |
+|--------|-------------|
+| Claude Code | `CLAUDE.md` |
+| Codex CLI (and other `AGENTS.md`-aware tools) | `AGENTS.md` |
+| Cursor | `.cursor/rules/selvedge.md` (or legacy `.cursorrules`) |
+| Gemini CLI | `GEMINI.md` |
+
+This installs the canonical agent-instructions block, sentinel-bracketed
+(`<!-- selvedge:start -->` / `<!-- selvedge:end -->`) so future
+`--install` calls update the bracketed region without disturbing
+anything else in the file. To print the block for copying:
+
+```bash
+selvedge prompt
+```
+
+Prefer to copy-paste? The same block is one click away on the website:
+**[selvedge.sh/prompt-block](https://selvedge.sh/prompt-block/)** — with a
+copy button and notes on what your agent does with it.
+
+**4. Install the post-commit hook**
+
+```bash
+selvedge install-hook
+```
+
+That's the same four steps the wizard runs.
+
+</details>
+
+---
+
+<a id="works-with-any-mcp-client"></a>
+
+## Works with compatible agents
+
+Selvedge has no required agent brand or model provider. Its MCP interface uses
+local stdio: a compatible client must be able to launch `selvedge-server` and
+call its tools. Remote-HTTP-only clients need a separate stdio bridge; Selvedge
+does not provide a hosted endpoint. An agent with shell access can instead use
+`selvedge log` and the read commands.
+
+The integrations below are examples. Choose the one matching your client, or
+configure another stdio MCP client using its own settings format:
+
+<details>
+<summary><b>Claude Code</b></summary>
+
+### Optional Claude Code plugin
 
 Two commands, inside Claude Code. No prior `pip install` — the plugin
 bootstraps the server itself via `uvx` (or `pipx`):
@@ -338,132 +396,7 @@ launcher then prefers over `uvx` for an exact pinned version.
 > the one that updates itself. If you're on the plugin and only want the
 > post-commit commit-hash stamping, run `selvedge install-hook` on its own.
 
-### Any other MCP client — `selvedge setup`
-
-Cursor, Copilot, Windsurf, Codex CLI, Gemini CLI, and the rest:
-
-```bash
-pip install selvedge
-cd your-project
-selvedge setup
-```
-
-That's it. `selvedge setup` is an interactive wizard: it detects which AI
-tools you have (Claude Code, Cursor, Copilot), writes the MCP entry into
-each one's config, drops the canonical agent-instructions block into your
-project's prompt file (`CLAUDE.md` / `.cursorrules` /
-`copilot-instructions.md`), installs the PreToolUse enforcement hook into
-`.claude/settings.json` (Claude Code only — blocks schema/migration edits
-until `prior_attempts` has been checked; `--skip-enforcement-hook` to opt
-out), runs `selvedge init`, and installs the post-commit hook. Every
-modified file gets a `.bak` written next to it before any change reaches
-disk. Re-running is a no-op.
-
-For CI bootstrap or `devcontainer.json` `postCreateCommand`:
-```bash
-selvedge setup --non-interactive --yes
-```
-
-**Verify the wiring** — open a second terminal in the same project:
-
-```bash
-selvedge watch
-```
-
-Make any change in your AI tool — add a column, rename a function, add an
-env var. `selvedge watch` should print the new event within a second of
-the agent calling `log_change`. If nothing arrives, run `selvedge doctor`
-for a single-command health check that tells you which step is silently
-broken.
-
-**Query your history:**
-
-```bash
-selvedge status                        # recent activity + missing-commit count
-selvedge diff users                    # all changes to the users table
-selvedge diff users.email              # changes to a specific column
-selvedge blame payments.amount         # what changed last and why
-selvedge history --since 30d           # last 30 days of changes
-selvedge history --since 15m           # last 15 minutes ('m' = minutes)
-selvedge changeset add-stripe-billing  # all events for a feature/task
-selvedge search "stripe"               # full-text search
-selvedge stats                         # log_change coverage report (per-agent)
-selvedge import migrations/            # backfill from migration files
-selvedge export --format csv           # dump history to CSV
-```
-
-<details>
-<summary><b>Manual install</b> — if you'd rather wire it up yourself</summary>
-
-If you don't want to run the wizard, the four manual steps it automates:
-
-**1. Initialize in your project**
-
-```bash
-cd your-project
-selvedge init
-```
-
-**2. Register the MCP server**
-
-Selvedge is a standard stdio MCP server, so it works with any MCP client —
-Claude Code, Cursor, Windsurf, Codex CLI, Gemini CLI, and more. See
-**[Works with any MCP client](#works-with-any-mcp-client)** for the exact
-config per client. For Claude Code:
-
-```bash
-claude mcp add selvedge -- selvedge-server
-```
-
-**3. Tell your agent to use it**
-
-```bash
-selvedge prompt --install CLAUDE.md
-```
-
-Point `--install` at whichever prompt file your client reads — the block
-itself is identical across clients:
-
-| Client | Prompt file |
-|--------|-------------|
-| Claude Code | `CLAUDE.md` |
-| Codex CLI (and other `AGENTS.md`-aware tools) | `AGENTS.md` |
-| Cursor | `.cursor/rules/selvedge.md` (or legacy `.cursorrules`) |
-| Gemini CLI | `GEMINI.md` |
-
-This installs the canonical agent-instructions block, sentinel-bracketed
-(`<!-- selvedge:start -->` / `<!-- selvedge:end -->`) so future
-`--install` calls update the bracketed region without disturbing
-anything else in the file. Or pipe it:
-
-```bash
-selvedge prompt | tee -a CLAUDE.md
-```
-
-Prefer to copy-paste? The same block is one click away on the website:
-**[selvedge.sh/prompt-block](https://selvedge.sh/prompt-block)** — with a
-copy button and notes on what your agent does with it.
-
-**4. Install the post-commit hook**
-
-```bash
-selvedge install-hook
-```
-
-That's the same four steps the wizard runs.
-
-</details>
-
----
-
-## Works with any MCP client
-
-Selvedge is a standard stdio MCP server — its launch command is
-`selvedge-server`, put on your `PATH` by `pip install selvedge`. Any
-MCP-capable client can run it. Pick yours:
-
-<details>
-<summary><b>Claude Code</b></summary>
+### Manual MCP connection
 
 ```bash
 claude mcp add selvedge -- selvedge-server
@@ -515,7 +448,7 @@ Docs: <https://cursor.com/docs/mcp>
 
 Windsurf hot-reloads the file — no restart needed. The in-app
 **Plugins → View raw config** button opens the exact file Cascade reads.
-Docs: <https://docs.windsurf.com/windsurf/cascade/mcp>
+Docs: <https://docs.devin.ai/desktop/cascade/mcp>
 </details>
 
 <details>
@@ -529,7 +462,7 @@ command = "selvedge-server"
 ```
 
 Or run `codex mcp add selvedge -- selvedge-server`.
-Docs: <https://developers.openai.com/codex/config-reference>
+Docs: <https://learn.chatgpt.com/docs/config-file/config-reference>
 </details>
 
 <details>
@@ -570,9 +503,8 @@ selvedge-server`).
 
 ## How it works
 
-Selvedge runs as an MCP server. AI agents in tools like Claude Code call
-Selvedge's tools as they work — logging structured change events to a local
-SQLite database.
+Selvedge runs as a local MCP server or CLI. Compatible agents call its tools
+as they work, logging structured change events to a local SQLite database.
 
 Each event records:
 - **What** changed (entity path, change type, diff)
@@ -636,6 +568,35 @@ When connected as an MCP server, Selvedge exposes:
 | `prior_attempts` | Prior change attempts on an entity + inferred outcome (tried → reverted → re-opened) — call it before editing. Optional `fuzzy` query adds semantically similar records (needs the `semantic` extra; falls back to substring) |
 | `stale_decisions` | Decisions due for a revisit: past their `revisit_after` and still in active use (`flag="revisit_due"`), or whose `stale_when` condition matched a later change (`flag="review_suggested"`) |
 
+
+`prior_attempts` also returns a standalone recorded `revert` when its original
+attempt predates the store, including Git-imported reverts. Its ID and original
+rationale remain available for a targeted `supersede`.
+
+For strict existing CLI clients, `prior-attempts --json` retains the v0.3.19
+list and row keys, including `[]` when no attempt matches. It does not insert
+query metadata into the event's stored `metadata`. Default CLI and MCP
+recall do not check chain integrity.
+
+Use `prior-attempts --json-report` or MCP `prior_attempts(output_format="report-v1")`
+for an explicit, versioned report with `attempts`, `query_status`, `integrity`,
+and `warnings`, even on an empty query. These two report forms are identical;
+`attempts` contains actual events only. Report diagnostics appear in
+`warnings` and may also appear in returned event notes and CLI stderr.
+The existing optional fuzzy fallback note stays on both legacy row surfaces.
+CLI `--json` and `--json-report` are mutually exclusive.
+
+The bounded integrity check uses the same SQLite snapshot as recall and reports
+`intact`, `failed`, or `unknown`, scoped to `local_chain_snapshot`. It examines
+at most 1,000 events and 1,000 chain records (including boundaries), with an
+8 MiB content cap and a SQLite VM work cap.
+Unavailable/partial chains, larger stores and check errors remain unknown.
+An intact chain does not prove correctness, identity, authenticity or complete
+history. `confidence: "exact"` describes recorded provenance; no-match is not
+approval. Run `selvedge verify` for the full local audit. No new dependency or
+external service is used. See [the output contract](https://github.com/masondelan/selvedge/blob/main/docs/recall-output.md) for
+exact fields, compatibility behavior and limits.
+
 ---
 
 ## CLI reference
@@ -660,6 +621,7 @@ selvedge prior-attempts ENTITY            Prior attempts + inferred outcome,
                        [--description T]   with the tried → reverted →
                        [--all]             re-opened trail + status line
                        [--window 7d]       (--all widens recall)
+                       [--json-report]     versioned query metadata + attempts
                        [--fuzzy TEXT]      add semantic matches (needs the
                                            semantic extra; substring fallback)
 selvedge supersede ENTITY                 Re-open a reverted decision —
@@ -674,7 +636,7 @@ selvedge stale [--entity ENTITY]          Decisions due for a revisit: past
               [--agent NAME]              stale_when matched by a later change
               [--json]                    ("review suggested")
 selvedge stats [--since SINCE]            Tool call coverage report (per-tool, per-agent)
-selvedge doctor [--json]                  Health check: DB path, schema, hook, MCP wiring
+selvedge doctor [--agent CLIENT] [--json] Health check; optional project agent-hook diagnostics
 selvedge install-hook [--path PATH]       Install git post-commit hook
                      [--window MIN]       (default 60 minutes)
 selvedge backfill-commit --hash HASH      Backfill git_commit on recent events
@@ -771,19 +733,46 @@ Every key also has an env override (`SELVEDGE_DIFF_BYTES`,
 ## Reviewing captured intent in a pull request
 
 `.selvedge/selvedge.db` is a SQLite file, so the reasoning inside it doesn't
-show up in a diff. Export a Markdown digest next to it and commit both:
+show up in a diff. If you want a reviewable copy, export a Markdown digest:
 
 ```bash
 selvedge export --format markdown -o .selvedge/DECISIONS.md
-git add .selvedge/
+git add .selvedge/DECISIONS.md
 ```
 
-The digest is grouped by entity with **reverted decisions first**, and it is
-deterministic — regenerating with no new events produces a zero-line diff, so
+The digest is grouped by entity with **reverted and rejected decisions first**.
+Explicit `reject` events appear under **Considered and rejected**, separate from
+**Tried and reverted**. The latest event determines the section; a later
+`supersede` moves either kind to **Re-opened** while retaining the full history.
+Human-readable `blame` also labels explicit rejections as "rejected". For API
+compatibility, JSON `status` and trail `phase` keep the existing `reverted`
+negative-verdict category; `change_type: "reject"` identifies a rejection.
+
+The digest is deterministic — regenerating with no new events produces a zero-line diff, so
 it stays reviewable instead of becoming noise everyone learns to skip. Heading
 anchors derive from the entity path, so links into it keep working as it
 grows. Regenerate it in the same commit as the code, or from a pre-commit
 hook.
+
+To catch a stale or missing digest in a hook or CI, use the same filters and
+output path with `--check`:
+
+```bash
+selvedge export --format markdown -o .selvedge/DECISIONS.md --check
+```
+
+The check exits **0** silently when the UTF-8, LF-terminated bytes match,
+**1** with a unified diff when stale or missing (or an error when unreadable),
+and **2** for invalid arguments. It requires Markdown and an explicit file;
+stdout and other formats are rejected. It does not rewrite the digest, create
+or migrate a database, change stored records, or start background update and
+telemetry checks. Use an existing initialized store in CI, selected through the
+normal database resolution or `SELVEDGE_DB`. SQLite may maintain its normal WAL
+locking files while reading. Regenerate without `--check` to update the digest.
+
+Publishing either the digest or database is optional. Review captured reasoning
+and metadata for secrets and private information before committing or sharing
+them; a generated diff can also expose that information in CI logs.
 
 ---
 
@@ -820,7 +809,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0            # full history so commits can be matched
-      - uses: masondelan/selvedge@v0.3.11   # pin to a release tag (or @main for latest)
+      - uses: masondelan/selvedge@v0.3.22   # pin to a release tag (or @main for latest)
         with:
           since: 30d
           fail-under: "0.5"         # optional: fail below 50% coverage; omit to report only
@@ -838,6 +827,8 @@ git history (`fetch-depth: 0`). Inputs: `since`, `window`, `limit`,
 
 ## Contributing
 
+Read the [feedback and review process](https://github.com/masondelan/selvedge/blob/main/docs/community-feedback.md) for reporting problems, evaluating feature requests and following up on discussions.
+
 ```bash
 git clone https://github.com/masondelan/selvedge
 cd selvedge
@@ -851,4 +842,11 @@ See `CLAUDE.md` for architecture details and the phase roadmap.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](https://github.com/masondelan/selvedge/blob/main/LICENSE).
+
+### Decision context for reviewers
+
+The [shared ledger and PR review Action](https://github.com/masondelan/selvedge/blob/main/docs/review-context.md) shows recorded
+reasons, rejected paths, actor/session attribution and integrity for touched
+entities. The [matched injection pilot](https://github.com/masondelan/selvedge/tree/main/bench/decision_memory/results/2026-10-01/)
+reports every trial and limits its conclusion to the tested synthetic tasks.
